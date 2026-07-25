@@ -1,0 +1,255 @@
+@import url("https://fonts.googleapis.com/css2?family=Sarabun:wght@400;500;600;700;800&family=Inter:wght@400;500;600;700;800&family=Fredoka:wght@300..700&family=Mali:wght@300..700&family=Press+Start+2P&family=VT323&display=swap");
+
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ── Design Tokens ── */
+:root {
+  --background: 85 30% 97%;
+  /* Warm Cream #FAF9F6 */
+  --foreground: 260 8% 22%;
+  /* Warm Slate */
+  --card: 85 15% 99%;
+  --card-foreground: 260 8% 22%;
+  --popover: 0 0% 100%;
+  --popover-foreground: 260 8% 22%;
+  --primary: 350 70% 52%;
+  /* Soft Pink Accent */
+  --primary-foreground: 0 0% 100%;
+  --secondary: 85 12% 94%;
+  --secondary-foreground: 260 8% 22%;
+  --muted: 85 10% 96%;
+  --muted-foreground: 260 4% 46%;
+  --accent: 180 60% 42%;
+  /* Mint Teal */
+  --accent-foreground: 0 0% 100%;
+  --destructive: 0 84% 60%;
+  --destructive-foreground: 0 0% 98%;
+  --border: 85 8% 88%;
+  --input: 85 8% 88%;
+  --ring: 350 70% 52%;
+  --radius: 2rem;
+  --shadow-soft: 0 2px 12px -2px rgba(15, 23, 42, 0.04), 0 8px 30px -6px rgba(15, 23, 42, 0.06);
+  --shadow-crisp: 0 1px 4px rgba(15, 23, 42, 0.04), 0 4px 16px rgba(15, 23, 42, 0.05);
+  --shadow-elevated: 0 4px 20px -4px rgba(15, 23, 42, 0.06), 0 16px 48px -12px rgba(15, 23, 42, 0.10);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out-quart: cubic-bezier(0.25, 1, 0.5, 1);
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+
+  html {
+    color-scheme: light;
+  }
+
+  html.dark {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply bg-background text-foreground antialiased;
+    font-family: 'Sarabun', 'Inter', sans-serif;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-family: 'Sarabun', 'Inter', sans-serif;
+    @apply font-bold tracking-tight;
+    line-height: 1.15;
+  }
+
+  /* Respect reduced motion */
+  @media (prefers-reduced-motion: reduce) {
+
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
+  }
+}
+
+/* ── Utility Classes ── */
+@layer utilities {
+  /* Font themes */
+  .font-cute {
+    font-family: 'Fredoka', 'Mali', 'Sarabun', sans-serif !important;
+  }
+
+  .font-retro {
+    font-family: 'Press Start 2P', 'VT323', 'Sarabun', monospace !important;
+  }
+
+  .font-standard {
+    font-family: 'Inter', 'Sarabun', sans-serif !important;
+  }
+
+  /* Card styling */
+  .card-premium {
+    @apply bg-white border border-slate-100 rounded-3xl;
+    box-shadow: var(--shadow-soft);
+    transition: box-shadow 0.35s var(--ease-out-expo), transform 0.35s var(--ease-out-expo);
+  }
+
+  .card-premium:hover {
+    box-shadow: var(--shadow-elevated);
+    transform: translateY(-2px);
+  }
+
+  .card-glass {
+    @apply bg-white/90 backdrop-blur-xl border border-white/60 rounded-3xl;
+    box-shadow: var(--shadow-soft);
+  }
+
+  /* Ambient light blooms */
+  .bloom-pink {
+    background: radial-gradient(ellipse at center, oklch(70% 0.12 350 / 0.15), transparent 70%);
+  }
+
+  .bloom-mint {
+    background: radial-gradient(ellipse at center, oklch(70% 0.10 180 / 0.12), transparent 70%);
+  }
+
+  .bloom-gold {
+    background: radial-gradient(ellipse at center, oklch(82% 0.12 80 / 0.12), transparent 70%);
+  }
+
+  /* App surface with atmospheric light */
+  .app-surface {
+    background:
+      radial-gradient(1000px 600px at 15% -5%, oklch(70% 0.12 350 / 0.08), transparent 50%),
+      radial-gradient(800px 500px at 88% 15%, oklch(70% 0.10 180 / 0.07), transparent 50%),
+      radial-gradient(700px 450px at 50% 100%, oklch(82% 0.12 80 / 0.05), transparent 50%),
+      linear-gradient(to bottom, hsl(var(--background)), hsl(var(--background)));
+  }
+
+  /* Grain texture overlay */
+  .grain::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    opacity: 0.05;
+    mix-blend-mode: multiply;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='220' height='220' filter='url(%23n)' opacity='.55'/%3E%3C/svg%3E");
+    border-radius: inherit;
+    z-index: 2;
+  }
+
+  /* Hairline separator */
+  .hairline {
+    background: linear-gradient(to right,
+        transparent,
+        hsl(var(--border)),
+        transparent);
+  }
+
+  /* Enter animations */
+  .enter {
+    animation: enter 520ms var(--ease-out-expo) both;
+  }
+
+  .enter-delayed {
+    animation: enter 520ms var(--ease-out-expo) both;
+    animation-delay: 120ms;
+  }
+
+  @keyframes enter {
+    from {
+      opacity: 0;
+      transform: translateY(10px);
+      filter: blur(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+      filter: blur(0);
+    }
+  }
+
+  /* Focus ring */
+  .focus-ring {
+    @apply focus-visible:outline-none focus-visible:ring-4 focus-visible:ring-ring/15 focus-visible:border-ring;
+  }
+
+  /* Scrollbar */
+  .subtle-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: hsl(var(--border)) transparent;
+  }
+
+  .subtle-scroll::-webkit-scrollbar {
+    height: 8px;
+    width: 8px;
+  }
+
+  .subtle-scroll::-webkit-scrollbar-thumb {
+    background: hsl(var(--border));
+    border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  /* Scan line effect for camera mockup */
+  .scan-line {
+    position: relative;
+    overflow: hidden;
+  }
+
+  .scan-line::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 1px;
+    background: linear-gradient(to right, transparent, hsl(var(--primary) / 0.3), transparent);
+    animation: scan-line 3s linear infinite;
+  }
+
+  @keyframes scan-line {
+    0% {
+      top: 0%;
+    }
+    100% {
+      top: 100%;
+    }
+  }
+
+  /* Shimmer surface */
+  .shimmer-surface {
+    background: linear-gradient(110deg,
+        transparent 30%,
+        oklch(100% 0 0 / 0.25) 50%,
+        transparent 70%);
+    background-size: 200% 100%;
+    animation: shimmer 3s linear infinite;
+  }
+
+  @keyframes shimmer {
+    0% {
+      background-position: 200% 0;
+    }
+    100% {
+      background-position: -200% 0;
+    }
+  }
+
+  /* Text balance for headings */
+  .text-balance {
+    text-wrap: balance;
+  }
+}

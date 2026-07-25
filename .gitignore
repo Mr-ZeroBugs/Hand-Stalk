@@ -1,0 +1,20 @@
+node_modules
+dist
+.DS_Store
+server/public
+vite.config.ts.*
+*.tar.gz
+.env
+
+# Python virtual environment (very large, should not be in git)
+training/.venv/
+training/__pycache__/
+training/**/__pycache__/
+training/**/*.pyc
+
+# Large binary / model files — use Git LFS if needed
+*.keras
+hand_landmarker.task
+
+# Build artifacts
+client/dist/

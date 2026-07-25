@@ -1,0 +1,10 @@
+numpy
+opencv-python
+mediapipe
+tensorflow==2.21.0
+tf-keras==2.21.0
+protobuf>=6.31.1,<8
+setuptools<81
+tensorflowjs>=4.20.0
+scikit-learn
+mss
