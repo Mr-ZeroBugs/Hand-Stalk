@@ -10,8 +10,8 @@ export function useCamera() {
             const mediaStream = await navigator.mediaDevices.getUserMedia({
                 video: {
                     facingMode,
-                    width: { ideal: 960 },
-                    height: { ideal: 540 },
+                    width: { ideal: 640 },
+                    height: { ideal: 360 },
                     frameRate: { ideal: 24, max: 30 }
                 },
                 audio: false

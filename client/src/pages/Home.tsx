@@ -151,7 +151,7 @@ export default function Home() {
               >
                 <img
                   src="/Logo.png"
-                  alt="Handstalk"
+                  alt="Sign Talk"
                   className="w-7 h-7 object-contain rounded-lg"
                 />
                 <div className="h-px w-6 bg-slate-300" />
@@ -674,7 +674,7 @@ export default function Home() {
                   className="text-xs font-black uppercase tracking-[0.22em]"
                   style={{ color: "oklch(20% 0.01 222)" }}
                 >
-                  Handstalk
+                  Sign Talk
                 </span>
               </div>
               <p

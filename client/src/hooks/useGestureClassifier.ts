@@ -1,8 +1,10 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import * as tf from "@tensorflow/tfjs";
 import { loadGestureModel } from "@/lib/gestureModelLoader";
-import { extractHandFeatures } from "@/lib/handFeatures";
+import { extractAbsoluteHandFeatures, extractHandFeatures } from "@/lib/handFeatures";
 import { assessGestureWindow, GESTURE_WINDOW_FRAMES } from "@/lib/gestureWindow";
+import { createSignDecisionGate } from "@/lib/signDecision";
+import { MAX_SIGN_DURATION_MS, MAX_SIGN_FRAMES, prepareSignClip, type CapturedSignFrame } from "@/lib/signClip";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const FALLBACK_ACTIONS = [
@@ -15,11 +17,6 @@ const FALLBACK_ACTIONS = [
 
 const SEQUENCE_LENGTH = GESTURE_WINDOW_FRAMES;
 const NUM_FEATURES = 126;          // 21 landmarks × 3 coords × 2 hands
-const CONFIDENCE_THRESHOLD = 0.85;   // Minimum softmax confidence to consider
-const VOTE_WINDOW = 8;            // Sliding-window size for majority vote
-const VOTE_RATIO = 0.75;         // Fraction of window that must agree
-const COOLDOWN_MS = 800;          // Minimum ms between emitting the same gesture
-const HOLD_MS = 500;          // How long to keep currentGesture after hand leaves
 
 // Keep model labels intact (its output dimension depends on them), while
 // temporarily suppressing labels that are not ready to be shown to users.
@@ -37,27 +34,24 @@ export function useGestureClassifier(isActive: boolean = true) {
     const [currentGesture, setCurrentGesture] = useState<string | null>(null);
     const [confidence, setConfidence] = useState<number>(0);
     const [isHandPresent, setIsHandPresent] = useState(false);
+    const [confirmedGesture, setConfirmedGesture] = useState<{ id: number; text: string } | null>(null);
+    const [captureProtocol, setCaptureProtocol] = useState("legacy-unknown");
 
     // ── Refs ───────────────────────────────────────────────────────────────
     /** Rolling 30-frame feature buffer fed to LSTM */
     const bufferRef = useRef<number[][]>([]);
     const windowTimesRef = useRef<number[]>([]);
+    const segmentFramesRef = useRef<CapturedSignFrame[]>([]);
+    const missingSinceRef = useRef<number | null>(null);
+    const segmentTooLongRef = useRef(false);
     /** Skip counter so we infer every 2nd frame (~15 Hz at 30fps) */
     const frameSkipRef = useRef<number>(0);
-    /** Sliding window of recent raw predictions for majority voting */
-    const voteWindowRef = useRef<string[]>([]);
-    /** Last gesture that was emitted (for cooldown dedup) */
-    const lastEmittedRef = useRef<string | null>(null);
-    /** Timestamp of last emission (for cooldown) */
-    const lastEmittedTimeRef = useRef<number>(0);
-    /** Timer that clears currentGesture a short while after hand leaves */
-    const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const decisionGateRef = useRef(createSignDecisionGate());
+    const confirmationIdRef = useRef(0);
 
-    // ── Cleanup on unmount ─────────────────────────────────────────────────
-    useEffect(() => {
-        return () => {
-            if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
-        };
+    const emitConfirmed = useCallback((word: string) => {
+        confirmationIdRef.current++;
+        setConfirmedGesture({ id: confirmationIdRef.current, text: word });
     }, []);
 
     // ── Load TF.js model ───────────────────────────────────────────────────
@@ -72,9 +66,10 @@ export function useGestureClassifier(isActive: boolean = true) {
             try {
                 setIsLoading(true);
                 setLoadError(null);
-                const [loadedModel, labelsRes] = await Promise.all([
+                const [loadedModel, labelsRes, metadataRes] = await Promise.all([
                     loadGestureModel("/models/gesture_lstm/model.json"),
                     fetch("/models/gesture_lstm/labels.json", { cache: "no-store" }),
+                    fetch("/models/gesture_lstm/capture_metadata.json", { cache: "no-store" }),
                 ]);
 
                 const loadedActions: string[] = labelsRes.ok
@@ -94,8 +89,12 @@ export function useGestureClassifier(isActive: boolean = true) {
                 }
 
                 if (isMounted) {
+                    const metadata = metadataRes.ok ? await metadataRes.json().catch(() => null) : null;
+                    const protocol = metadata?.captureProtocol === "segmented-30-v3"
+                        ? "segmented-30-v3" : "legacy-unknown";
                     setModel(loadedModel);
                     setActions(loadedActions);
+                    setCaptureProtocol(protocol);
                     setIsModelLoaded(true);
                     console.log("[GestureClassifier] Model loaded:", loadedActions.length, "classes");
                 }
@@ -125,54 +124,72 @@ export function useGestureClassifier(isActive: boolean = true) {
                 hand.some((lm: any) => Math.abs(lm.x) > 0.001 || Math.abs(lm.y) > 0.001)
             );
 
+        const now = performance.now();
         if (!hasHand) {
-            // Hand left frame: flush buffer & vote window so the *next* gesture
-            // starts clean (prevents buffer contamination / label bleeding).
-            bufferRef.current = [];
-            windowTimesRef.current = [];
-            frameSkipRef.current = 0;
-            voteWindowRef.current = [];
-            setIsHandPresent(false);
-
-            // Keep currentGesture visible briefly so Translate.tsx has time to
-            // pick it up before we clear it.
-            if (lastEmittedRef.current && !holdTimerRef.current) {
-                holdTimerRef.current = setTimeout(() => {
-                    setCurrentGesture(null);
-                    setConfidence(0);
-                    lastEmittedRef.current = null;
-                    holdTimerRef.current = null;
-                }, HOLD_MS);
+            missingSinceRef.current ??= now;
+            const decision = decisionGateRef.current.observe({
+                label: null, confidence: 0, margin: 0,
+                handPresent: false, atMs: now,
+            });
+            setCurrentGesture(decision.preview);
+            setConfidence(decision.confidence);
+            if (decision.commit) emitConfirmed(decision.commit);
+            if (captureProtocol !== "segmented-30-v3" || now - missingSinceRef.current >= 300) {
+                // A completed hand gap separates this segment from the next.
+                bufferRef.current = [];
+                windowTimesRef.current = [];
+                segmentFramesRef.current = [];
+                segmentTooLongRef.current = false;
+                frameSkipRef.current = 0;
             }
+            setIsHandPresent(false);
             return;
         }
 
-        // Hand is visible — cancel any pending hold-clear timer
+        missingSinceRef.current = null;
         setIsHandPresent(true);
-        if (holdTimerRef.current) {
-            clearTimeout(holdTimerRef.current);
-            holdTimerRef.current = null;
-        }
 
         // 2. Extract & wrist-relative-normalize landmarks → flat feature vector
         const frame = extractHandFeatures(results);
 
         // 3. Maintain rolling 30-frame buffer
-        bufferRef.current.push(frame);
-        windowTimesRef.current.push(performance.now());
-        if (bufferRef.current.length > SEQUENCE_LENGTH) {
-            bufferRef.current.shift();
-            windowTimesRef.current.shift();
+        let modelFrames: number[][];
+        if (captureProtocol === "segmented-30-v3") {
+            if (segmentTooLongRef.current) return;
+            segmentFramesRef.current.push({
+                atMs: now, relative: frame, absolute: extractAbsoluteHandFeatures(results),
+            });
+            if (segmentFramesRef.current.length > MAX_SIGN_FRAMES ||
+                now - segmentFramesRef.current[0].atMs > MAX_SIGN_DURATION_MS) {
+                segmentTooLongRef.current = true;
+                decisionGateRef.current.reset();
+                setCurrentGesture(null);
+                setConfidence(0);
+                return;
+            }
+            const prepared = prepareSignClip(segmentFramesRef.current);
+            if (!prepared.ok) return;
+            modelFrames = prepared.clip.landmarks;
+        } else {
+            // Existing deployed weights were trained on fixed 30-frame windows.
+            bufferRef.current.push(frame);
+            windowTimesRef.current.push(now);
+            if (bufferRef.current.length > SEQUENCE_LENGTH) {
+                bufferRef.current.shift();
+                windowTimesRef.current.shift();
+            }
+            const windowStatus = assessGestureWindow(windowTimesRef.current);
+            if (windowStatus === "too-slow") {
+                bufferRef.current = [frame];
+                windowTimesRef.current = [now];
+                decisionGateRef.current.reset();
+                setCurrentGesture(null);
+                setConfidence(0);
+                return;
+            }
+            if (windowStatus !== "ready") return;
+            modelFrames = bufferRef.current;
         }
-
-        const windowStatus = assessGestureWindow(windowTimesRef.current);
-        if (windowStatus === "too-slow") {
-            bufferRef.current = [frame];
-            windowTimesRef.current = [performance.now()];
-            voteWindowRef.current = [];
-            return;
-        }
-        if (windowStatus !== "ready") return;
 
         // 4. Run inference every 2nd frame once buffer is full (~15 Hz)
         frameSkipRef.current++;
@@ -180,7 +197,7 @@ export function useGestureClassifier(isActive: boolean = true) {
         frameSkipRef.current = 0;
 
         tf.tidy(() => {
-            const input = tf.tensor3d([bufferRef.current], [1, SEQUENCE_LENGTH, NUM_FEATURES]);
+            const input = tf.tensor3d([modelFrames], [1, SEQUENCE_LENGTH, NUM_FEATURES]);
             const probs = (model.predict(input) as tf.Tensor).dataSync();
 
             // Find argmax
@@ -190,89 +207,64 @@ export function useGestureClassifier(isActive: boolean = true) {
                 if (probs[i] > maxProb) { maxProb = probs[i]; maxIdx = i; }
             }
 
+            let secondProb = 0;
+            for (let i = 0; i < probs.length; i++) {
+                if (i !== maxIdx && probs[i] > secondProb) secondProb = probs[i];
+            }
             const predicted = actions[maxIdx] ?? null;
-            const idleLabel = actions.includes("ปกติ") ? "ปกติ" : null;
-
-            // Do not let a temporarily disabled label enter the vote window or
-            // remain visible from a previous prediction.
-            if (predicted && SUPPRESSED_GESTURES.has(predicted)) {
-                voteWindowRef.current = [];
-                setCurrentGesture(null);
-                setConfidence(0);
-                return;
-            }
-
-            // 5. Sliding-window majority vote (filters out mid-sign transition noise)
-            if (predicted) {
-                voteWindowRef.current.push(predicted);
-                if (voteWindowRef.current.length > VOTE_WINDOW) voteWindowRef.current.shift();
-            }
-
-            if (maxProb < 0.5) {
-                // Very uncertain → clear vote window so noise doesn't accumulate
-                voteWindowRef.current = [];
-                return;
-            }
-
-            const votes: Record<string, number> = {};
-            for (const g of voteWindowRef.current) votes[g] = (votes[g] ?? 0) + 1;
-
-            let majorityLabel = idleLabel;
-            let topVotes = 0;
-            for (const [g, c] of Object.entries(votes)) {
-                if (c > topVotes) { topVotes = c; majorityLabel = g; }
-            }
-
-            const voteRatio = voteWindowRef.current.length > 0
-                ? topVotes / voteWindowRef.current.length
-                : 0;
-
-            // 6. Emit only when consensus + confidence + cooldown all pass
-            if (
-                majorityLabel &&
-                majorityLabel !== idleLabel &&
-                maxProb >= CONFIDENCE_THRESHOLD &&
-                voteRatio >= VOTE_RATIO
-            ) {
-                const now = Date.now();
-                const sameCooldown = majorityLabel === lastEmittedRef.current &&
-                    now - lastEmittedTimeRef.current < COOLDOWN_MS;
-
-                if (!sameCooldown) {
-                    lastEmittedRef.current = majorityLabel;
-                    lastEmittedTimeRef.current = now;
-                    setCurrentGesture(majorityLabel);
-                    setConfidence(maxProb);
-                }
-            }
+            const decision = decisionGateRef.current.observe({
+                label: predicted && !SUPPRESSED_GESTURES.has(predicted) ? predicted : null,
+                confidence: maxProb,
+                margin: maxProb - secondProb,
+                handPresent: true,
+                atMs: now,
+            });
+            setCurrentGesture(decision.preview);
+            setConfidence(decision.confidence);
+            if (decision.commit) emitConfirmed(decision.commit);
         });
-    }, [model, actions, isActive]);
+    }, [model, actions, isActive, emitConfirmed, captureProtocol]);
 
-    // ── resetBuffer: called by Translate.tsx after commit ─────────────────
-    // Flushes LSTM buffer, vote window, and gesture state so the next sign
-    // starts from a completely clean slate (prevents label bleeding).
+    // Flush both protocol buffers when translation mode changes.
     const resetBuffer = useCallback(() => {
         bufferRef.current = [];
         windowTimesRef.current = [];
+        segmentFramesRef.current = [];
+        segmentTooLongRef.current = false;
+        missingSinceRef.current = null;
         frameSkipRef.current = 0;
-        voteWindowRef.current = [];
-        lastEmittedRef.current = null;
-        if (holdTimerRef.current) {
-            clearTimeout(holdTimerRef.current);
-            holdTimerRef.current = null;
-        }
+        decisionGateRef.current.reset();
         setCurrentGesture(null);
         setConfidence(0);
     }, []);
 
+    const confirmGesture = useCallback(() => {
+        const word = decisionGateRef.current.confirm();
+        if (word) {
+            // Manual confirmation is also a segment boundary, even if hands
+            // remain visible. Keep the gate lock to prevent duplicate words.
+            bufferRef.current = [];
+            windowTimesRef.current = [];
+            segmentFramesRef.current = [];
+            segmentTooLongRef.current = false;
+            frameSkipRef.current = 0;
+            setCurrentGesture(null);
+            setConfidence(0);
+            emitConfirmed(word);
+        }
+    }, [emitConfirmed]);
+
     return {
         classifyFrame,
         currentGesture,
+        confirmedGesture,
         confidence,
         isHandPresent,
         isModelLoaded,
         isLoading,
         loadError,
+        captureProtocol,
         resetBuffer,
+        confirmGesture,
     };
 }

@@ -25,6 +25,7 @@ export const trainingSamples = pgTable("training_samples", {
   captureProtocol: text("capture_protocol").default("legacy-unknown").notNull(),
   captureDurationMs: integer("capture_duration_ms"),
   landmarks: jsonb("landmarks").$type<number[][]>().notNull(),
+  sourceFrames: jsonb("source_frames").$type<Array<{ tMs: number; landmarks: number[] }> | null>(),
   capturedAt: timestamp("captured_at", { withTimezone: true }).notNull(),
   createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
   status: text("status").default("pending").notNull(),

@@ -133,6 +133,9 @@ def train():
     loss, accuracy = model.evaluate(X_test, y_test)
     with open(MODELS_DIR / 'labels.json', 'w', encoding='utf-8') as f:
         json.dump([str(action) for action in ACTIONS], f, ensure_ascii=False, indent=2)
+    with open(MODELS_DIR / 'capture_metadata.json', 'w', encoding='utf-8') as f:
+        json.dump({'captureProtocol': 'legacy-unknown', 'sequenceLength': SEQUENCE_LENGTH,
+                   'features': NO_FEATURES}, f, ensure_ascii=False, indent=2)
     print(f"\nFinal Test Loss: {loss:.4f}")
     print(f"Final Test Accuracy: {accuracy*100:.2f}%")
     print(f"\nModel saved to {checkpoint_path}")

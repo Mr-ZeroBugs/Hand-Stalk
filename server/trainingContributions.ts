@@ -7,9 +7,13 @@ import { trainingSamples } from "../shared/schema.js";
 const sampleSchema = z.object({
   id: z.string().uuid(),
   className: z.string().trim().min(1).max(80),
-  captureProtocol: z.enum(["fresh-30-v2", "legacy-unknown"]),
+  captureProtocol: z.enum(["segmented-30-v3", "fresh-30-v2", "legacy-unknown"]),
   captureDurationMs: z.number().int().min(0).max(60000).nullable(),
   landmarks: z.array(z.array(z.number().finite()).length(126)).length(30),
+  sourceFrames: z.array(z.object({
+    tMs: z.number().int().min(0).max(12000),
+    landmarks: z.array(z.number().finite()).length(126),
+  })).min(6).max(120).nullable().optional(),
   timestamp: z.number().int().positive(),
   sessionId: z.string().uuid(),
   consent: z.literal(true),
@@ -18,7 +22,14 @@ const sampleSchema = z.object({
 ).length >= 15, "At least 15 frames must contain detected hand landmarks")
   .refine(sample => sample.captureProtocol !== "fresh-30-v2" ||
     (sample.captureDurationMs !== null && sample.captureDurationMs >= 2400 && sample.captureDurationMs <= 6000),
-  "Fresh-window recordings need a duration between 2.4 and 6 seconds");
+  "Fresh-window recordings need a duration between 2.4 and 6 seconds")
+  .refine(sample => sample.captureProtocol !== "segmented-30-v3" || (
+    sample.captureDurationMs !== null &&
+    sample.captureDurationMs >= 500 && sample.captureDurationMs <= 12000 &&
+    !!sample.sourceFrames && sample.sourceFrames[0].tMs === 0 &&
+    Math.abs(sample.sourceFrames[sample.sourceFrames.length - 1].tMs - sample.captureDurationMs) <= 1 &&
+    sample.sourceFrames.every((frame, index) => index === 0 || frame.tMs > sample.sourceFrames![index - 1].tMs)
+  ), "Segmented recordings need a complete source clip with ordered timestamps");
 
 function hasAdminAccess(req: Request): boolean {
   const configured = process.env.SIGNTALK_TRAINING_ADMIN_TOKEN;
@@ -88,6 +99,7 @@ export function registerTrainingContributionRoutes(app: Express) {
         captureProtocol: sample.captureProtocol,
         captureDurationMs: sample.captureDurationMs,
         landmarks: sample.landmarks,
+        sourceFrames: sample.sourceFrames ?? null,
         capturedAt: new Date(sample.timestamp),
       }).onConflictDoNothing().returning({ id: trainingSamples.id });
       if (!inserted.length) {
@@ -148,6 +160,7 @@ export function registerTrainingContributionRoutes(app: Express) {
         capturedAt: trainingSamples.capturedAt,
         status: trainingSamples.status,
         ...(includeLandmarks ? { landmarks: trainingSamples.landmarks } : {}),
+        ...(includeLandmarks ? { sourceFrames: trainingSamples.sourceFrames } : {}),
       }).from(trainingSamples).where(reviewedBefore
         ? and(eq(trainingSamples.status, status), lte(trainingSamples.reviewedAt, reviewedBefore))
         : eq(trainingSamples.status, status));

@@ -63,6 +63,7 @@ def convert():
     model_path = MODELS_DIR / 'gesture_lstm.keras'
     target_dir = WEB_MODEL_DIR
     labels_path = MODELS_DIR / 'labels.json'
+    metadata_path = MODELS_DIR / 'capture_metadata.json'
     
     if not os.path.exists(model_path):
         print(f"Error: Model not found at {model_path}. Train the model first.")
@@ -92,6 +93,12 @@ def convert():
     else:
         with open(target_dir / 'labels.json', 'w', encoding='utf-8') as f:
             json.dump([str(action) for action in ACTIONS], f, ensure_ascii=False, indent=2)
+
+    if metadata_path.exists():
+        shutil.copyfile(metadata_path, target_dir / 'capture_metadata.json')
+    elif (target_dir / 'capture_metadata.json').exists():
+        # Never leave an old protocol marker beside newly converted weights.
+        (target_dir / 'capture_metadata.json').unlink()
 
     print("Conversion complete!")
     print(f"Files saved in: {target_dir}")

@@ -6,13 +6,13 @@ config();
 
 const [siteUrl, outputPath] = process.argv.slice(2);
 const token = process.env.SIGNTALK_TRAINING_ADMIN_TOKEN;
-const captureProtocol = process.env.SIGNTALK_CAPTURE_PROTOCOL || "fresh-30-v2";
+const captureProtocol = process.env.SIGNTALK_CAPTURE_PROTOCOL || "segmented-30-v3";
 if (!siteUrl || !outputPath || !token) {
   process.stderr.write("Usage: SIGNTALK_TRAINING_ADMIN_TOKEN=... node script/export-approved-training.mjs <site-url> <output.json>\n");
   process.exit(1);
 }
-if (!["fresh-30-v2", "legacy-unknown"].includes(captureProtocol)) {
-  throw new Error("SIGNTALK_CAPTURE_PROTOCOL must be fresh-30-v2 or legacy-unknown");
+if (!["segmented-30-v3", "fresh-30-v2", "legacy-unknown"].includes(captureProtocol)) {
+  throw new Error("SIGNTALK_CAPTURE_PROTOCOL must be segmented-30-v3, fresh-30-v2, or legacy-unknown");
 }
 
 const samples = [];
@@ -38,6 +38,7 @@ do {
       captureProtocol: sample.captureProtocol,
       captureDurationMs: sample.captureDurationMs,
       landmarks: sample.landmarks,
+      sourceFrames: sample.sourceFrames ?? null,
       contributorId: sample.contributorId,
       sessionId: sample.sessionId,
       timestamp: new Date(sample.capturedAt).getTime(),

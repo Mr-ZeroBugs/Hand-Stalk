@@ -3,14 +3,17 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Link } from "wouter";
 import {
   Loader2, Camera, CheckCircle2, Circle, Square,
-  Download, Upload, Zap, ArrowLeft, BarChart3, Trash2,
-  Brain, FolderOpen
+  Download, Upload, ArrowLeft, Trash2
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useCamera } from "@/hooks/useCamera";
 import { useHandDetection } from "@/hooks/useHandDetection";
-import { extractHandFeatures } from "@/lib/handFeatures";
-import { assessGestureWindow, GESTURE_WINDOW_FRAMES } from "@/lib/gestureWindow";
+import { extractAbsoluteHandFeatures, extractHandFeatures } from "@/lib/handFeatures";
+import { loadTrainingSamples, saveTrainingSamples } from "@/lib/trainingStore";
+import {
+  MAX_SIGN_DURATION_MS, MAX_SIGN_FRAMES, prepareSignClip, SIGN_MODEL_FRAMES,
+  type CapturedSignFrame, type SourceSignFrame,
+} from "@/lib/signClip";
 
 const GESTURE_CLASSES = [
   // หมวด 1: อาการป่วยและอวัยวะ
@@ -26,7 +29,7 @@ const GESTURE_CLASSES = [
 ];
 
 const INITIAL_GOAL_PER_CLASS = 40;
-const FRAMES_PER_SAMPLE = GESTURE_WINDOW_FRAMES;
+const FRAMES_PER_SAMPLE = SIGN_MODEL_FRAMES;
 
 type LandmarkData = number[][];
 
@@ -36,12 +39,83 @@ interface SampleData {
   landmarks: LandmarkData;
   timestamp: number;
   sessionId?: string;
+  contributorId?: string;
   uploadedBy?: string;
-  captureProtocol?: "fresh-30-v2" | "legacy-unknown";
+  captureProtocol?: "segmented-30-v3" | "fresh-30-v2" | "legacy-unknown";
   captureDurationMs?: number | null;
+  sourceFrames?: SourceSignFrame[];
 }
 
 type ProgressMap = Record<string, number>;
+
+const CONTRIBUTOR_STORAGE_KEY = "signtalk-training-contributor-id";
+
+function getLocalContributorId(): string {
+  try {
+    const existing = localStorage.getItem(CONTRIBUTOR_STORAGE_KEY);
+    if (existing) return existing;
+    const created = `browser-${crypto.randomUUID()}`;
+    localStorage.setItem(CONTRIBUTOR_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return `session-${crypto.randomUUID()}`;
+  }
+}
+
+const HAND_CONNECTIONS: [number, number][] = [
+  [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15],
+  [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+];
+
+function SignClipPreview({ frames }: { frames: SourceSignFrame[] }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx || frames.length === 0) return;
+    let animationFrameId = 0;
+    const startedAt = performance.now();
+    const duration = Math.max(1, frames[frames.length - 1].tMs);
+
+    const draw = () => {
+      const elapsed = (performance.now() - startedAt) % (duration + 650);
+      const frame = frames.find((item) => item.tMs >= elapsed) ?? frames[frames.length - 1];
+      ctx.fillStyle = "#0f172a";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      for (let hand = 0; hand < 2; hand++) {
+        const offset = hand * 63;
+        const points = Array.from({ length: 21 }, (_, index) => {
+          const base = offset + index * 3;
+          return { x: frame.landmarks[base], y: frame.landmarks[base + 1], z: frame.landmarks[base + 2] };
+        });
+        if (points.every((point) => point.x === 0 && point.y === 0 && point.z === 0)) continue;
+        ctx.strokeStyle = hand === 0 ? "#38bdf8" : "#f472b6";
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.lineWidth = 3;
+        for (const [from, to] of HAND_CONNECTIONS) {
+          ctx.beginPath();
+          ctx.moveTo(points[from].x * canvas.width, points[from].y * canvas.height);
+          ctx.lineTo(points[to].x * canvas.width, points[to].y * canvas.height);
+          ctx.stroke();
+        }
+        for (const point of points) {
+          ctx.beginPath();
+          ctx.arc(point.x * canvas.width, point.y * canvas.height, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      animationFrameId = requestAnimationFrame(draw);
+    };
+
+    draw();
+    return () => cancelAnimationFrame(animationFrameId);
+  }, [frames]);
+
+  return <canvas ref={canvasRef} width={640} height={360} role="img" aria-label="ภาพเคลื่อนไหวข้อมูลพิกัดมือของท่าที่เพิ่งอัด" className="mt-3 aspect-video w-full max-w-lg rounded-xl scale-x-[-1]" />;
+}
 
 export default function Training() {
   const { stream, error: cameraError, startCamera, stopCamera, videoRef } = useCamera();
@@ -49,55 +123,50 @@ export default function Training() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   // Use refs for animation-loop-internal state to avoid re-render storms
-  const sampleBufferRef = useRef<Array<{ features: number[]; capturedAt: number }>>([]);
+  const sampleBufferRef = useRef<CapturedSignFrame[]>([]);
   const isCollectingRef = useRef(false);
   const collectingClassRef = useRef("");
+  const collectingStartedAtRef = useRef(0);
   const captureSessionIdRef = useRef(crypto.randomUUID());
+  const captureContributorIdRef = useRef(getLocalContributorId());
 
   const [selectedClass, setSelectedClass] = useState<string>("");
   const [isCollecting, setIsCollecting] = useState(false);
   const [frameCount, setFrameCount] = useState(0);
+  const [draftSample, setDraftSample] = useState<SampleData | null>(null);
   const [progress, setProgress] = useState<ProgressMap>({});
   const [allSamples, setAllSamples] = useState<SampleData[]>([]);
+  const [isLoadingSamples, setIsLoadingSamples] = useState(true);
+  const [isStorageReady, setIsStorageReady] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
-  const [inviteCode, setInviteCode] = useState("");
-  const [isUploading, setIsUploading] = useState(false);
-  const [remoteCount, setRemoteCount] = useState<number | null>(null);
-  const [consentGiven, setConsentGiven] = useState(false);
 
-  // Local collection is deliberately separate from the retired shared autosave.
-  // Contributors should export their dataset until persistent storage is ready.
+  // IndexedDB holds full source clips; migrate legacy localStorage drafts once.
   useEffect(() => {
-    const loadSavedData = () => {
-      const saved = localStorage.getItem("signtalk-training-samples");
-      if (saved) {
-        try {
-          const parsed = (JSON.parse(saved) as SampleData[]).map(sample => ({
-            ...sample,
-            id: sample.id || crypto.randomUUID(),
-          }));
-          setAllSamples(parsed);
-          try { localStorage.setItem("signtalk-training-samples", JSON.stringify(parsed)); } catch { /* export remains available */ }
-          const prog: ProgressMap = {};
-          GESTURE_CLASSES.forEach(cls => {
-            prog[cls] = parsed.filter(s => s.className === cls).length;
-          });
-          setProgress(prog);
-        } catch { /* ignore */ }
-      }
-    };
-
-    loadSavedData();
+    let mounted = true;
+    loadTrainingSamples<SampleData>().then(parsed => {
+      if (!mounted) return;
+      setAllSamples(parsed);
+      setIsStorageReady(true);
+      const prog: ProgressMap = {};
+      GESTURE_CLASSES.forEach(cls => {
+        prog[cls] = parsed.filter(s => s.className === cls).length;
+      });
+      setProgress(prog);
+    }).catch(error => {
+      console.error("Could not load training samples:", error);
+      if (mounted) setStatusMsg("อ่านข้อมูลในเบราว์เซอร์ไม่ได้ กรุณาอย่าล้างข้อมูล และแจ้งผู้ดูแลเพื่อตรวจข้อมูลเดิม");
+    }).finally(() => {
+      if (mounted) setIsLoadingSamples(false);
+    });
+    return () => { mounted = false; };
   }, []);
 
-  // Persist local drafts; exporting JSON remains the durable backup path.
+  // Persist local clips without the small localStorage quota.
   const saveSamples = useCallback((samples: SampleData[]) => {
-    try {
-      localStorage.setItem("signtalk-training-samples", JSON.stringify(samples));
-    } catch (e) {
-      console.warn("Local training draft could not be saved:", e);
-      setStatusMsg("พื้นที่บันทึกในเบราว์เซอร์เต็ม กรุณากดส่งออกข้อมูลทันที ก่อนปิดหน้านี้");
-    }
+    void saveTrainingSamples(samples).catch(error => {
+      console.error("Local training draft could not be saved:", error);
+      setStatusMsg("บันทึกในเบราว์เซอร์ไม่สำเร็จ กรุณากดส่งออกข้อมูลทันที ก่อนปิดหน้านี้");
+    });
 
     const prog: ProgressMap = {};
     GESTURE_CLASSES.forEach(cls => {
@@ -122,9 +191,9 @@ export default function Training() {
     const render = () => {
       if (videoRef.current && canvasRef.current && ctx) {
         const { results, isFresh } = detectWithFreshness(videoRef.current);
-        ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+        if (isFresh) ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
 
-        if (results?.landmarks && results.landmarks.length > 0) {
+        if (isFresh && results?.landmarks && results.landmarks.length > 0) {
           for (const landmarks of results.landmarks) {
             ctx.fillStyle = "#ec4899";
             ctx.strokeStyle = "#f472b6";
@@ -151,11 +220,12 @@ export default function Training() {
 
           // Read from ref — never causes re-render
           if (isCollectingRef.current && isFresh) {
-            if (sampleBufferRef.current.length < FRAMES_PER_SAMPLE) {
-              sampleBufferRef.current = [...sampleBufferRef.current, {
-                features: extractHandFeatures(results),
-                capturedAt: performance.now(),
-              }];
+            if (sampleBufferRef.current.length < MAX_SIGN_FRAMES) {
+              sampleBufferRef.current.push({
+                relative: extractHandFeatures(results),
+                absolute: extractAbsoluteHandFeatures(results),
+                atMs: performance.now(),
+              });
               // Update frame count display only every 3 frames to reduce re-renders
               if (sampleBufferRef.current.length % 3 === 0) {
                 setFrameCount(sampleBufferRef.current.length);
@@ -163,6 +233,14 @@ export default function Training() {
             }
           }
         }
+      }
+
+      if (isCollectingRef.current && performance.now() - collectingStartedAtRef.current > MAX_SIGN_DURATION_MS + 1000) {
+        isCollectingRef.current = false;
+        sampleBufferRef.current = [];
+        setIsCollecting(false);
+        setFrameCount(0);
+        setStatusMsg("อัดนานเกินไป กรุณาอัดหนึ่งท่าให้จบภายใน 12 วินาทีแล้วลองใหม่");
       }
 
       animId = requestAnimationFrame(render);
@@ -183,11 +261,13 @@ export default function Training() {
     sampleBufferRef.current = [];
     setFrameCount(0);
 
-    const windowStatus = assessGestureWindow(buffer.map(frame => frame.capturedAt));
-    if (!currentSelectedClass || windowStatus !== "ready") {
-      setStatusMsg(windowStatus === "too-slow"
-        ? "ตรวจจับมือช้า/หลุดนานเกินไปสำหรับหนึ่งท่า กรุณาอัดใหม่ในสภาพแสงที่ดีขึ้น"
-        : `อัดไม่ครบหน้าต่าง ${FRAMES_PER_SAMPLE} เฟรมใหม่ กรุณาอัดใหม่`);
+    const prepared = prepareSignClip(buffer);
+    if (!currentSelectedClass || !prepared.ok) {
+      setStatusMsg(prepared.ok ? "กรุณาเลือกท่าก่อนอัด" : prepared.reason === "too-short"
+        ? "ท่าสั้นเกินไปหรือเห็นมือไม่ต่อเนื่อง กรุณาอัดใหม่ให้ครบตั้งแต่เริ่มจนจบ"
+        : prepared.reason === "too-long"
+          ? "ท่ายาวเกิน 12 วินาที กรุณาอัดหนึ่งท่าต่อครั้ง"
+          : "ข้อมูลจากกล้องไม่ต่อเนื่อง กรุณาอัดใหม่");
       return;
     }
 
@@ -195,38 +275,51 @@ export default function Training() {
       const newSample: SampleData = {
         id: crypto.randomUUID(),
         className: currentSelectedClass,
-        landmarks: buffer.map(frame => frame.features),
+        landmarks: prepared.clip.landmarks,
         timestamp: Date.now(),
         sessionId: captureSessionIdRef.current,
-        captureProtocol: "fresh-30-v2",
-        captureDurationMs: Math.round(buffer[buffer.length - 1].capturedAt - buffer[0].capturedAt),
+        contributorId: captureContributorIdRef.current,
+        captureProtocol: prepared.clip.captureProtocol,
+        captureDurationMs: prepared.clip.captureDurationMs,
+        sourceFrames: prepared.clip.sourceFrames,
       };
-      // Update state and persist — saveSamples called OUTSIDE state updater
-      setAllSamples(prev => {
-        const updated = [...prev, newSample];
-        // Schedule localStorage save asynchronously after render to avoid blocking
-        setTimeout(() => saveSamples(updated), 0);
-        return updated;
-      });
-      setStatusMsg(`เก็บท่า "${currentSelectedClass}" ${buffer.length} เฟรมใหม่ เรียบร้อย!`);
+      setDraftSample(newSample);
+      setStatusMsg(`อัดท่า "${currentSelectedClass}" ครบแล้ว (${buffer.length} เฟรม, ${(prepared.clip.captureDurationMs / 1000).toFixed(1)} วินาที) กรุณาตรวจแล้วเลือกเก็บหรืออัดใหม่`);
     } catch (err) {
       console.error("finishSample error:", err);
       setStatusMsg("เกิดข้อผิดพลาดขณะเก็บตัวอย่าง ลองใหม่อีกครั้ง");
     }
-  }, [saveSamples]);
+  }, []);
 
   useEffect(() => {
-    if (isCollecting && frameCount >= FRAMES_PER_SAMPLE) finishSample(collectingClassRef.current);
-  }, [frameCount, isCollecting, finishSample]);
+    if (isCollecting && frameCount >= MAX_SIGN_FRAMES) {
+      isCollectingRef.current = false;
+      sampleBufferRef.current = [];
+      setIsCollecting(false);
+      setFrameCount(0);
+      setStatusMsg("ครบขีดจำกัดก่อนกดจบท่า กรุณาอัดใหม่ให้ครบหนึ่งท่าภายใน 12 วินาที");
+    }
+  }, [frameCount, isCollecting]);
 
   const startCollecting = () => {
     if (!selectedClass) return;
+    setDraftSample(null);
     sampleBufferRef.current = [];
     collectingClassRef.current = selectedClass;
+    collectingStartedAtRef.current = performance.now();
     setFrameCount(0);
     isCollectingRef.current = true;
     setIsCollecting(true);
-    setStatusMsg(`กำลังอัดท่า "${selectedClass}" · ระบบจะหยุดเองเมื่อครบ ${FRAMES_PER_SAMPLE} เฟรมใหม่`);
+    setStatusMsg(`กำลังอัดท่า "${selectedClass}" · เริ่มทำท่าทันที แล้วกด “จบท่า” เมื่อทำครบ`);
+  };
+
+  const acceptDraft = () => {
+    if (!draftSample) return;
+    const updated = [...allSamples, draftSample];
+    setAllSamples(updated);
+    saveSamples(updated);
+    setStatusMsg(`เก็บตัวอย่าง "${draftSample.className}" แล้ว สามารถอัดรอบถัดไปหรือส่งข้อมูลได้`);
+    setDraftSample(null);
   };
 
   const cancelCollecting = () => {
@@ -241,7 +334,7 @@ export default function Training() {
     const updated = allSamples.filter(s => s.className !== cls);
     setAllSamples(updated);
     saveSamples(updated);
-    setStatusMsg(`🗑️ ลบข้อมูล "${cls}" ในเบราว์เซอร์นี้แล้ว ข้อมูลที่ส่งเข้าศูนย์กลางยังอยู่`);
+    setStatusMsg(`ลบข้อมูล "${cls}" ในเบราว์เซอร์นี้แล้ว`);
   };
 
   const exportData = () => {
@@ -259,7 +352,7 @@ export default function Training() {
     a.download = `signtalk_training_data_${Date.now()}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    setStatusMsg("ดาวน์โหลด dataset เรียบร้อยแล้ว นำไฟล์ไปไว้ที่ training/data/dataset.json");
+    setStatusMsg("ดาวน์โหลดไฟล์ JSON แล้ว ส่งไฟล์นี้ให้ผู้ดูแลโครงการเพื่อตรวจและรวมข้อมูลก่อนเทรน");
   };
 
   const importData = () => {
@@ -305,193 +398,58 @@ export default function Training() {
   };
 
   const clearAllData = () => {
-    if (!confirm("ลบข้อมูลในเบราว์เซอร์นี้ทั้งหมด? ข้อมูลที่ส่งเข้าศูนย์กลางแล้วจะยังอยู่")) return;
+    if (!confirm("ลบข้อมูลในเบราว์เซอร์นี้ทั้งหมด? กรุณาส่งออกไฟล์สำรองก่อนลบ")) return;
     setAllSamples([]);
     saveSamples([]);
-    setStatusMsg("🗑️ ล้างข้อมูลทั้งหมดแล้ว");
-  };
-
-  const clearUploadedLocal = () => {
-    const count = allSamples.filter(sample => sample.uploadedBy).length;
-    if (!count || !confirm(`ลบสำเนาในเบราว์เซอร์ของ ${count} ตัวอย่างที่ส่งแล้ว? ข้อมูลในศูนย์กลางจะยังอยู่`)) return;
-    const remaining = allSamples.filter(sample => !sample.uploadedBy);
-    setAllSamples(remaining);
-    saveSamples(remaining);
-    setStatusMsg(`ลบสำเนาในเบราว์เซอร์ ${count} ตัวอย่างแล้ว ข้อมูลในศูนย์กลางยังอยู่`);
-  };
-
-  const uploadPending = async () => {
-    if (!consentGiven) {
-      setStatusMsg("กรุณายืนยันความยินยอมก่อนส่งข้อมูล");
-      return;
-    }
-    if (inviteCode.trim().length < 16) {
-      setStatusMsg("กรุณากรอกรหัสเชิญที่ได้รับจากผู้ดูแล");
-      return;
-    }
-    const pending = allSamples.filter(sample => !sample.uploadedBy);
-    if (!pending.length) {
-      setStatusMsg("ไม่มีตัวอย่างใหม่ที่ต้องส่ง");
-      return;
-    }
-    setIsUploading(true);
-    const uploadedIds = new Set<string>();
-    let contributorId = "";
-    let failure = "";
-    try {
-      for (const sample of pending) {
-        const response = await fetch("/api/training/contributions", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "x-training-invite": inviteCode.trim() },
-          body: JSON.stringify({
-            id: sample.id,
-            className: sample.className,
-            captureProtocol: sample.captureProtocol || "legacy-unknown",
-            captureDurationMs: sample.captureDurationMs ?? null,
-            landmarks: sample.landmarks,
-            timestamp: sample.timestamp,
-            sessionId: sample.sessionId || captureSessionIdRef.current,
-            consent: true,
-          }),
-        });
-        const result = await response.json();
-        if (!response.ok || !result.success) {
-          failure = result.error || `ส่งข้อมูลไม่สำเร็จ (${response.status})`;
-          break;
-        }
-        uploadedIds.add(sample.id!);
-        contributorId = result.contributorId;
-      }
-      if (uploadedIds.size) {
-        const updated = allSamples.map(sample => uploadedIds.has(sample.id!)
-          ? { ...sample, uploadedBy: contributorId }
-          : sample);
-        setAllSamples(updated);
-        saveSamples(updated);
-      }
-      setStatusMsg(failure
-        ? `ส่งแล้ว ${uploadedIds.size} ตัวอย่าง แต่หยุดเพราะ: ${failure}`
-        : `ส่งข้อมูล ${uploadedIds.size} ตัวอย่างเข้าศูนย์กลางแล้ว รอผู้ดูแลตรวจ`);
-      if (contributorId) {
-        const response = await fetch("/api/training/contributions", {
-          headers: { "x-training-invite": inviteCode.trim() },
-        });
-        if (response.ok) {
-          const result = await response.json();
-          setRemoteCount(result.samples?.filter((sample: { status: string }) => sample.status !== "withdrawn").length ?? null);
-        }
-      }
-    } catch (error) {
-      setStatusMsg(`เชื่อมต่อศูนย์กลางไม่ได้ ส่งแล้ว ${uploadedIds.size} ตัวอย่าง กรุณาลองอีกครั้ง`);
-      if (uploadedIds.size) {
-        const updated = allSamples.map(sample => uploadedIds.has(sample.id!)
-          ? { ...sample, uploadedBy: contributorId }
-          : sample);
-        setAllSamples(updated);
-        saveSamples(updated);
-      }
-    } finally {
-      setIsUploading(false);
-    }
+    setStatusMsg("ล้างข้อมูลในเบราว์เซอร์นี้ทั้งหมดแล้ว");
   };
 
   const totalSamples = allSamples.length;
-  const completedClasses = GESTURE_CLASSES.filter(cls => (progress[cls] || 0) >= INITIAL_GOAL_PER_CLASS).length;
   const readyClasses = GESTURE_CLASSES.filter(cls => (progress[cls] || 0) > 0).length;
 
   return (
     <div className="min-h-screen pb-20" style={{ background: "oklch(0.985 0.004 90)" }}>
       <div className="max-w-[72rem] mx-auto px-4 sm:px-6 lg:px-8 pt-6">
-        {/* Header */}
-        <div className="flex items-center justify-between mb-6">
-          <div className="flex items-center gap-3">
+        <div className="mb-6 flex flex-col gap-5 border-b border-slate-200 pb-6 sm:flex-row sm:items-end sm:justify-between">
+          <div className="flex items-start gap-3">
             <Link href="/">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-white border border-slate-200 hover:bg-slate-50 cursor-pointer transition">
+              <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-white border border-slate-200 hover:bg-slate-50 cursor-pointer transition" aria-label="กลับหน้าแรก">
                 <ArrowLeft className="h-4 w-4 text-slate-500" />
               </div>
             </Link>
             <div>
-              <h1 className="text-xl font-black tracking-tight" style={{ color: "oklch(0.22 0.01 260)" }}>
-                เทรนโมเดล AI
-              </h1>
-              <p className="text-[11px] font-bold" style={{ color: "oklch(0.5 0.01 260)" }}>
-                เก็บพิกัดมือจากกล้อง · ส่งให้ตรวจ · ฝึกโมเดลแยกจากเว็บ
-              </p>
+              <p className="text-sm font-semibold text-sky-700">Sign Talk · ข้อมูลสำหรับฝึก AI</p>
+              <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">เก็บตัวอย่างท่ามือ</h1>
+              <p className="mt-1 max-w-2xl text-sm leading-relaxed text-slate-600">เลือกคำ อัดท่าตั้งแต่เริ่มจนจบ ตรวจตัวอย่าง แล้วส่งออกไฟล์ให้ผู้ดูแลนำไปฝึกโมเดล</p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button onClick={importData} className="flex items-center gap-1.5 px-3 py-2 text-[10px] font-black rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition">
-              <Upload className="h-3 w-3" /> นำเข้า
+          <div className="flex flex-wrap items-center gap-2 pl-[52px] sm:pl-0">
+            <button onClick={importData} disabled={!isStorageReady} className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600 disabled:opacity-40">
+              <Upload className="h-4 w-4" /> นำเข้าไฟล์
             </button>
-            <button onClick={exportData} disabled={totalSamples === 0} className="flex items-center gap-1.5 px-3 py-2 text-[10px] font-black rounded-xl border border-slate-200 bg-white hover:bg-slate-50 transition disabled:opacity-40">
-              <Download className="h-3 w-3" /> ส่งออก
-            </button>
-            <button onClick={clearAllData} disabled={totalSamples === 0} className="flex items-center gap-1.5 px-3 py-2 text-[10px] font-black rounded-xl border border-red-200 bg-white text-red-500 hover:bg-red-50 transition disabled:opacity-40">
-              <Trash2 className="h-3 w-3" /> ล้าง
+            <button onClick={exportData} disabled={!isStorageReady || totalSamples === 0} className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-slate-900 px-4 text-sm font-semibold text-white hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600 disabled:opacity-40">
+              <Download className="h-4 w-4" /> ส่งออกไฟล์ JSON
             </button>
           </div>
         </div>
 
-        {/* Progress Overview */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-6">
-          {[
-            { label: "ถึงเป้าหมายเริ่มต้น", value: `${completedClasses}/${GESTURE_CLASSES.length}`, icon: FolderOpen, color: "oklch(0.7 0.10 180)" },
-            { label: "ตัวอย่างทั้งหมด", value: `${totalSamples}`, icon: BarChart3, color: "oklch(0.7 0.12 350)" },
-            { label: "สถานะ", value: !stream ? "ปิดกล้อง" : isLoadingModel ? "โหลด..." : handDetectionError ? "มีปัญหา" : "พร้อม", icon: Zap, color: "oklch(0.82 0.12 80)" },
-            { label: "เป้าหมายเริ่มต้น/คำ", value: `${INITIAL_GOAL_PER_CLASS}`, icon: Brain, color: "oklch(0.55 0.15 280)" },
-          ].map(stat => (
-            <div key={stat.label} className="p-3 bg-white border border-slate-100 rounded-xl flex items-center gap-3 shadow-sm">
-              <div className="h-8 w-8 rounded-lg flex items-center justify-center" style={{ background: `${stat.color}20` }}>
-                <stat.icon className="h-4 w-4" style={{ color: stat.color }} />
-              </div>
-              <div>
-                <p className="text-[9px] font-black uppercase tracking-wider text-slate-400">{stat.label}</p>
-                <p className="text-sm font-black text-slate-800">{stat.value}</p>
-              </div>
-            </div>
-          ))}
+        <div className="mb-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-slate-600" aria-live="polite">
+          <span><strong className="font-bold text-slate-900">{totalSamples}</strong> ตัวอย่างในเบราว์เซอร์นี้</span>
+          <span><strong className="font-bold text-slate-900">{readyClasses}</strong> คำที่เริ่มเก็บแล้ว</span>
+          <span className="flex items-center gap-2"><span className={cn("h-2 w-2 rounded-full", !stream || isLoadingModel || handDetectionError ? "bg-slate-400" : "bg-emerald-500")} />{!stream ? "ยังไม่เปิดกล้อง" : isLoadingModel ? "กำลังเตรียมระบบตรวจมือ" : handDetectionError ? "ระบบตรวจมือมีปัญหา" : "กล้องพร้อม"}</span>
         </div>
 
-        <div className="mb-5 rounded-2xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-950">
+        <div className="mb-5 rounded-2xl bg-sky-50 px-4 py-4 text-sm text-sky-950 sm:px-5">
           <div className="flex items-start gap-3">
             <Camera className="mt-0.5 h-5 w-5 shrink-0 text-sky-600" />
             <div>
-              <p className="font-black">หน้านี้เก็บข้อมูลสำหรับเทรน ไม่ได้บันทึกไฟล์วิดีโอ MP4</p>
-              <p className="mt-0.5 text-xs leading-relaxed text-sky-800">
-                ระบบจะเก็บผลตรวจจับใหม่ 30 เฟรมต่อ 1 ท่า แล้วหยุดอัตโนมัติ (ประมาณ 3 วินาที) ข้อมูลเก็บในเบราว์เซอร์นี้เท่านั้น กรุณาส่งออกไฟล์ไว้สำรอง
-              </p>
-              <p className="mt-1 text-xs leading-relaxed text-sky-800">40 ตัวอย่างเป็นเพียงเป้าหมายเริ่มต้น ไม่ใช่เกณฑ์ว่าท่านั้นแม่นแล้ว ควรเก็บจากหลายคน หลายรอบ และหลายสภาพแสง</p>
+              <p className="font-bold">วิธีเก็บหนึ่งตัวอย่าง</p>
+              <p className="mt-1 leading-relaxed text-sky-900">เตรียมมือก่อนกดเริ่มอัด → ทำท่าตั้งแต่การเคลื่อนไหวแรกที่มีความหมาย → กดจบท่า → ดูภาพพิกัดมือย้อนหลังและกดเก็บ</p>
+              <p className="mt-2 text-xs leading-relaxed text-sky-800">ระบบเก็บพิกัดมือ ไม่เก็บวิดีโอ ข้อมูลอยู่ในเบราว์เซอร์นี้จนกว่าจะส่งออกไฟล์ JSON กรุณาส่งออกไว้สำรองเป็นระยะ</p>
             </div>
           </div>
         </div>
-
-        <section className="mb-5 rounded-2xl bg-white p-4 shadow-sm" aria-labelledby="contribution-heading">
-          <h2 id="contribution-heading" className="text-base font-bold text-slate-900">ส่งตัวอย่างให้ทีมช่วยเทรน</h2>
-          <p className="mt-1 text-sm text-slate-600">เก็บท่าในเบราว์เซอร์นี้ก่อน แล้วใส่รหัสเชิญเพื่อส่งเฉพาะตัวอย่างใหม่เข้าฐานข้อมูลกลาง ผู้ดูแลจะตรวจและอนุมัติก่อนนำไปฝึกโมเดล</p>
-          <div className="mt-3 flex flex-wrap items-end gap-3">
-            <label className="flex-1 min-w-[220px] text-sm font-medium text-slate-700">
-              รหัสเชิญส่วนตัว
-              <input type="password" autoComplete="off" value={inviteCode} onChange={event => setInviteCode(event.target.value)}
-                className="mt-1 h-11 w-full rounded-xl border border-slate-300 bg-white px-3 text-slate-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600"
-                placeholder="กรอกรหัสที่ผู้ดูแลส่งให้" />
-            </label>
-            <button type="button" onClick={uploadPending} disabled={isUploading || allSamples.length === 0 || !consentGiven}
-              className="h-11 rounded-xl bg-slate-900 px-5 text-sm font-bold text-white hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600 disabled:opacity-40">
-              {isUploading ? "กำลังส่ง..." : `ส่งตัวอย่างใหม่ (${allSamples.filter(sample => !sample.uploadedBy).length})`}
-            </button>
-          </div>
-          <label className="mt-3 flex items-start gap-2 text-sm text-slate-700">
-            <input type="checkbox" checked={consentGiven} onChange={event => setConsentGiven(event.target.checked)} className="mt-1 h-4 w-4" />
-            <span>ยินยอมส่งพิกัดจุดมือ (ไม่ใช่วิดีโอ) และรหัสผู้ร่วมเก็บข้อมูลให้ทีมโครงการใช้ตรวจและฝึกโมเดล สามารถขอถอนข้อมูลที่ส่งแล้วได้</span>
-          </label>
-          {remoteCount !== null && <p className="mt-2 text-sm text-slate-600">บัญชีนี้มีข้อมูลในศูนย์กลาง {remoteCount} ตัวอย่าง</p>}
-          {allSamples.some(sample => sample.uploadedBy) && (
-            <button type="button" onClick={clearUploadedLocal} className="mt-2 text-sm font-medium text-slate-600 underline underline-offset-2 hover:text-slate-900">
-              ลบเฉพาะสำเนาในเบราว์เซอร์ของตัวอย่างที่ส่งแล้ว เพื่อคืนพื้นที่
-            </button>
-          )}
-        </section>
 
         <div className="grid lg:grid-cols-[1fr_380px] gap-5">
           {/* Camera Panel */}
@@ -512,7 +470,7 @@ export default function Training() {
               <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-md">
                 <div className="text-center space-y-4">
                   <Loader2 className="h-10 w-10 animate-spin text-white mx-auto" />
-                  <p className="text-white/80 font-black text-xs uppercase tracking-widest">Loading MediaPipe Hands...</p>
+                  <p className="text-sm font-medium text-white/80">กำลังเตรียมระบบตรวจมือ...</p>
                 </div>
               </div>
             )}
@@ -531,22 +489,22 @@ export default function Training() {
                 >
                   <div className="absolute top-4 left-1/2 -translate-x-1/2 px-4 py-2 bg-pink-500 text-white rounded-full text-xs font-black flex items-center gap-2">
                     <div className="h-2 w-2 bg-white rounded-full animate-pulse" />
-                    กำลังอัด {frameCount}/{FRAMES_PER_SAMPLE} เฟรมใหม่
+                    กำลังอัด {frameCount} เฟรม · กดจบท่าเมื่อทำครบ
                   </div>
                 </motion.div>
               )}
             </AnimatePresence>
 
             {/* Bottom controls */}
-            <div className="absolute bottom-4 left-4 right-4 flex items-center gap-3">
+            <div className="absolute bottom-4 left-4 right-4 flex flex-col gap-2 sm:flex-row sm:items-center">
               <select
                 value={selectedClass}
                 onChange={e => setSelectedClass(e.target.value)}
                 disabled={isCollecting}
-                className="flex-1 h-11 rounded-xl bg-white/15 backdrop-blur-xl border border-white/20 text-white text-sm font-bold px-4 appearance-none cursor-pointer"
+                className="h-11 min-w-0 flex-1 rounded-xl border border-white/30 bg-slate-900/85 px-4 text-sm font-semibold text-white appearance-none cursor-pointer focus-visible:outline focus-visible:outline-2 focus-visible:outline-white"
                 style={{ backgroundImage: "url('data:image/svg+xml;utf8,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"14\" height=\"14\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"white\" stroke-width=\"3\"><path d=\"m6 9 6 6 6-6\"/></svg>')", backgroundRepeat: "no-repeat", backgroundPosition: "right 12px center" }}
               >
-                <option value="" className="text-slate-800">เลือกคลาสท่ามือ...</option>
+                <option value="" className="text-slate-800">เลือกคำที่ต้องการเก็บ...</option>
                 {GESTURE_CLASSES.map(cls => (
                   <option key={cls} value={cls} className="text-slate-800">
                     {cls} ({progress[cls] || 0} ตัวอย่าง)
@@ -555,14 +513,17 @@ export default function Training() {
               </select>
 
               {isCollecting ? (
-                <button onClick={cancelCollecting} className="h-11 px-5 rounded-xl bg-red-500 text-white font-black text-xs flex items-center gap-2 hover:bg-red-600 transition">
-                  <Square className="h-3.5 w-3.5 fill-white" /> ยกเลิก
-                </button>
+                <div className="flex gap-2">
+                  <button onClick={() => finishSample(collectingClassRef.current)} className="h-11 px-5 rounded-xl bg-sky-500 text-slate-950 font-bold text-sm flex items-center gap-2 hover:bg-sky-400 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-white">
+                    <Square className="h-3.5 w-3.5 fill-current" /> จบท่า
+                  </button>
+                  <button onClick={cancelCollecting} className="h-11 px-4 rounded-xl bg-slate-800 text-white font-semibold text-sm hover:bg-slate-700 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-white">ยกเลิก</button>
+                </div>
               ) : (
                 <button
                   onClick={startCollecting}
-                  disabled={!stream || !selectedClass || isLoadingModel || !!handDetectionError}
-                  className="h-11 px-5 rounded-xl bg-pink-500 text-white font-black text-xs flex items-center gap-2 hover:bg-pink-600 transition disabled:opacity-40"
+                  disabled={!stream || !selectedClass || isLoadingModel || isLoadingSamples || !isStorageReady || !!handDetectionError}
+                  className="h-11 px-5 rounded-xl bg-sky-500 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 hover:bg-sky-400 transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-white disabled:opacity-40"
                 >
                   <Camera className="h-3.5 w-3.5" /> เริ่มอัดท่า
                 </button>
@@ -571,8 +532,11 @@ export default function Training() {
           </div>
 
           {/* Gesture Class Progress List */}
-          <div className="bg-white border border-slate-100 rounded-3xl p-4 shadow-sm flex flex-col">
-            <h3 className="text-xs font-black uppercase tracking-widest text-slate-400 mb-3">ความคืบหน้ารายคลาส</h3>
+          <div className="flex flex-col rounded-3xl bg-white p-4 shadow-sm sm:p-5">
+            <div className="mb-3 flex items-baseline justify-between gap-3">
+              <h2 className="text-base font-bold text-slate-900">เลือกคำและดูจำนวนตัวอย่าง</h2>
+              <span className="text-xs text-slate-500">เป้าหมายเริ่มต้น {INITIAL_GOAL_PER_CLASS}/คำ</span>
+            </div>
             <div className="flex-1 space-y-1.5 overflow-y-auto max-h-[320px] pr-1">
               {GESTURE_CLASSES.map(cls => {
                 const count = progress[cls] || 0;
@@ -581,40 +545,27 @@ export default function Training() {
                 const isActive = selectedClass === cls;
 
                 return (
-                  <div
-                    key={cls}
-                    onClick={() => { if (!isCollecting) setSelectedClass(cls); }}
-                    onKeyDown={event => {
-                      if (!isCollecting && (event.key === "Enter" || event.key === " ")) {
-                        event.preventDefault();
-                        setSelectedClass(cls);
-                      }
-                    }}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={isActive}
-                    aria-label={`เลือกท่า ${cls} เก็บแล้ว ${count} ตัวอย่าง`}
-                    className={cn(
-                      "flex items-center gap-3 p-3 rounded-xl cursor-pointer transition-all border focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600",
-                      isActive ? "border-pink-300 bg-pink-50/50" : "border-transparent hover:bg-slate-50",
-                      isComplete && "border-emerald-200 bg-emerald-50/30"
-                    )}
-                  >
+                  <div key={cls} className="flex items-center gap-1">
                     <button
-                      onClick={(e) => { e.stopPropagation(); deleteClassData(cls); }}
-                      className="h-6 w-6 rounded-lg flex items-center justify-center hover:bg-red-100 transition opacity-40 hover:opacity-100 flex-shrink-0"
-                      title={`ลบข้อมูล ${cls}`}
+                      type="button"
+                      onClick={() => setSelectedClass(cls)}
+                      disabled={isCollecting}
+                      aria-pressed={isActive}
+                      aria-label={`เลือกท่า ${cls} เก็บแล้ว ${count} ตัวอย่าง`}
+                      className={cn(
+                        "flex min-w-0 flex-1 items-center gap-3 rounded-xl border p-3 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600 disabled:cursor-not-allowed",
+                        isActive ? "border-sky-300 bg-sky-50" : "border-transparent hover:bg-slate-50",
+                        isComplete && "border-emerald-200 bg-emerald-50/30"
+                      )}
                     >
-                      <Trash2 className="h-3 w-3 text-red-400" />
-                    </button>
-                    <div className="flex-1 min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between mb-1">
                         <span className="text-sm font-black text-slate-700 truncate">{cls}</span>
                         <span className="text-xs font-bold text-slate-500">{count} ตัวอย่าง</span>
                       </div>
                       <div className="h-1.5 bg-slate-100 rounded-full overflow-hidden">
                         <motion.div
-                          className={cn("h-full rounded-full", isComplete ? "bg-emerald-400" : "bg-pink-400")}
+                          className={cn("h-full rounded-full", isComplete ? "bg-emerald-400" : "bg-sky-500")}
                           initial={{ width: 0 }}
                           animate={{ width: `${pct}%` }}
                           transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
@@ -626,17 +577,37 @@ export default function Training() {
                     ) : (
                       <Circle className="h-5 w-5 text-slate-200 flex-shrink-0" />
                     )}
+                    </button>
+                    {count > 0 && (
+                      <button type="button" onClick={() => deleteClassData(cls)}
+                        className="flex h-9 w-9 flex-shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-red-50 hover:text-red-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-red-600"
+                        aria-label={`ลบข้อมูล ${cls}`}>
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
                   </div>
                 );
               })}
             </div>
 
-            <div className="mt-4 rounded-2xl bg-slate-50 p-3 text-xs leading-relaxed text-slate-600">
-              <p className="font-black text-slate-800">เก็บข้อมูลแล้วส่งออกไฟล์</p>
-              <p className="mt-1">ข้อมูลยังไม่ถูกรวมกับของคนอื่นหรือใช้เทรนอัตโนมัติ กด “ส่งออก” เพื่อสำรองและส่งให้ผู้ดูแลตรวจ ก่อนนำไปเทรน</p>
+            <div className="mt-4 rounded-2xl bg-slate-50 p-3 text-sm leading-relaxed text-slate-600">
+              ตัวอย่างที่เก็บอยู่เฉพาะในเบราว์เซอร์นี้ เมื่อต้องการส่งให้ทีม ให้กด “ส่งออกไฟล์ JSON” ด้านบนแล้วส่งไฟล์ให้ผู้ดูแล
             </div>
           </div>
         </div>
+
+        {draftSample && (
+          <section aria-label="ตรวจตัวอย่างก่อนเก็บ" className="mt-5 rounded-2xl border border-sky-200 bg-sky-50 p-4 sm:p-5">
+            <p className="text-sm font-black text-sky-950">ตรวจตัวอย่างก่อนเก็บ: {draftSample.className}</p>
+            <p className="mt-1 text-sm text-sky-900">อัดครบ {((draftSample.captureDurationMs ?? 0) / 1000).toFixed(1)} วินาที จาก {draftSample.sourceFrames?.length} เฟรม ตรวจว่าท่าเริ่มและจบครบจริง ถ้าไม่ครบให้อัดใหม่</p>
+            {draftSample.sourceFrames && <SignClipPreview frames={draftSample.sourceFrames} />}
+            <p className="mt-2 text-xs text-sky-900">ภาพนี้เป็นพิกัดมือที่บันทึกไว้ ไม่ใช่วิดีโอใบหน้าหรือภาพจากกล้อง</p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button onClick={acceptDraft} className="min-h-11 rounded-xl bg-slate-900 px-5 text-sm font-bold text-white hover:bg-slate-800 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600">เก็บตัวอย่างนี้</button>
+              <button onClick={startCollecting} className="min-h-11 rounded-xl border border-sky-300 bg-white px-5 text-sm font-bold text-sky-950 hover:bg-sky-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600">อัดใหม่</button>
+            </div>
+          </section>
+        )}
 
         {/* Status & Logs */}
         <AnimatePresence>
@@ -652,30 +623,12 @@ export default function Training() {
           )}
         </AnimatePresence>
 
-        <div className="mt-4 rounded-2xl border border-slate-200 bg-slate-900 p-4 text-slate-100">
-          <p className="text-sm font-black">เทรนโมเดลในเครื่อง</p>
-          <p className="mt-1 text-xs text-slate-300">ส่งออก dataset แล้ววางไว้ที่ <code>training/data/dataset.json</code></p>
-          <pre className="mt-3 overflow-x-auto text-[11px] leading-relaxed text-emerald-300">{`training/.venv/bin/python training/train_from_json.py
-training/.venv/bin/python training/convert_model.py`}</pre>
-        </div>
-
-        {/* Instructions */}
-        <div className="mt-8 grid sm:grid-cols-3 gap-3">
-          {[
-            { step: "1", title: "อัดท่าจนจบ", desc: "เลือกคลาส กดเริ่มอัด ทำท่าตั้งแต่ต้นจนจบจริง แล้วกดหยุด ระบบจะย่อทั้งท่าเป็น 30 เฟรม", color: "oklch(0.7 0.12 350)" },
-            { step: "2", title: "ส่งข้อมูลให้ตรวจ", desc: "กดส่งออกไฟล์ JSON แล้วให้ผู้ดูแลรวมและตรวจคุณภาพข้อมูล ก่อนเริ่มเทรนในเครื่อง", color: "oklch(0.7 0.10 180)" },
-            { step: "3", title: "ใช้งานจริง", desc: "ไปที่หน้าแปลภาษามือ เลือกโหมด On-Device AI เพื่อใช้โมเดลที่เทรนแล้ว", color: "oklch(0.82 0.12 80)" },
-          ].map((s, i) => (
-            <div key={s.step} className="p-4 bg-white border border-slate-100 rounded-2xl flex gap-3">
-              <div className="h-8 w-8 rounded-lg flex items-center justify-center flex-shrink-0" style={{ background: `${s.color}20`, color: s.color }}>
-                <span className="text-sm font-black">{s.step}</span>
-              </div>
-              <div>
-                <h4 className="text-xs font-black text-slate-800 mb-0.5">{s.title}</h4>
-                <p className="text-[11px] font-medium text-slate-500 leading-relaxed">{s.desc}</p>
-              </div>
-            </div>
-          ))}
+        <div className="mt-8 border-t border-slate-200 pt-5 text-sm text-slate-600">
+          <p className="font-semibold text-slate-900">จัดการข้อมูลในเบราว์เซอร์</p>
+          <p className="mt-1">ส่งออกไฟล์สำรองก่อนล้างข้อมูล ข้อมูลที่ลบจากเบราว์เซอร์นี้จะกู้คืนไม่ได้หากไม่มีไฟล์สำรอง</p>
+          <button onClick={clearAllData} disabled={!isStorageReady || totalSamples === 0} className="mt-3 inline-flex min-h-11 items-center gap-2 rounded-xl px-3 text-sm font-medium text-red-700 hover:bg-red-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-red-600 disabled:opacity-40">
+            <Trash2 className="h-4 w-4" /> ล้างข้อมูลทั้งหมดในเบราว์เซอร์
+          </button>
         </div>
       </div>
     </div>

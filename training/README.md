@@ -51,12 +51,26 @@ python train_model.py
 
 If your samples were created by the web UI, click `ส่งออก dataset` on `/training`, then put the downloaded file at `training/data/dataset.json`. The page collects and can submit recordings to a configured central database, but it does not train or publish a model in the browser.
 
-New web recordings use 30 *fresh* detector observations in roughly three seconds
-(accepted window: 2.4–6 seconds); the live classifier uses the same observation
-window. The trainer refuses to mix these `fresh-30-v2` samples with older
-variable-duration samples in one run. This does not make the current deployed
-model more accurate by itself: retrain and evaluate a candidate on held-out
-contributors before replacing it.
+The web collector now records one *complete* sign from the meaningful start of
+motion until the contributor presses “จบท่า”. The contributor reviews a landmark
+replay before keeping it. Each `segmented-30-v3` sample retains timed source
+frames (6–120 observations, 0.5–12 seconds) and derives a 30 × 126 tensor by
+time-uniform resampling that keeps the first and last frames. There is no
+automatic stop at frame 30. The original landmark coordinates are retained for
+future feature engineering; the current tensor remains wrist-relative.
+Local drafts now use browser IndexedDB so full source clips do not exhaust the
+small `localStorage` quota; existing localStorage drafts are migrated on first
+load. Contributors should still export JSON backups before clearing site data.
+
+The trainer refuses to mix capture protocols. A newly trained model carries
+`capture_metadata.json`: the live classifier resamples the ongoing sign for a
+`segmented-30-v3` model, while existing models without metadata keep their
+legacy fixed-window input. A new capture pipeline alone does **not** improve
+the existing deployed weights. Evaluate a candidate on held-out contributors
+before replacing them. In live translation, predictions remain previews until
+the signer confirms or the hands leave the view for 300 ms; only then does one
+word enter the chat. This is a conservative segmentation gate, not continuous
+sentence-level sign recognition.
 
 ### Shared collection on Vercel
 
@@ -84,10 +98,13 @@ distinct contributors are visible to the admin API. These checks do not
 approve samples or train a model.
 
 The shared contribution workflow needs a persistent PostgreSQL `DATABASE_URL` and the
-`training_samples` table. Review and apply the additive SQL migration at
-`migrations/0001_training_samples.sql` against the intended database before inviting
-anyone. Do not run a broad schema push against a production database without reviewing
-its proposed changes. Set `SIGNTALK_TRAINING_INVITES` to a JSON object of
+`training_samples` table. Apply `migrations/0001_training_samples.sql` when setting
+up a fresh database, then apply the additive
+`migrations/0002_training_source_frames.sql` **before deploying this code**.
+Existing installations that already ran 0001 only need 0002. Do not run a broad
+schema push against a production database without reviewing its proposed changes.
+Run `node script/check-training-db.mjs` to verify the required column and RLS.
+Set `SIGNTALK_TRAINING_INVITES` to a JSON object of
 distinct, long random invite codes mapped to stable contributor IDs, for example
 `{"a-unique-secret-at-least-16-characters":"signer-01"}`. Keep codes private and use
 one code per person. The browser does not save the invite code.
@@ -114,6 +131,9 @@ legacy records lacking contributor IDs; the script rejects mixed identity metada
 The trainer also rejects mixed capture protocols. At least three contributors
 are required for a signer-held-out split; two people are sufficient only for an
 initial upload/review/export transport test.
+The export command defaults to `segmented-30-v3`. To export previously collected
+recordings separately, set `SIGNTALK_CAPTURE_PROTOCOL=fresh-30-v2` (or
+`legacy-unknown`) and choose a different output file.
 Training runs on a separate machine, not inside a Vercel Function. Promote a candidate
 model to the live site only after checking its independent test results.
 

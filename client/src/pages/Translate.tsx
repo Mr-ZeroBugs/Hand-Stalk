@@ -5,6 +5,7 @@ import {
     Smile, User, Baby, Clock, Sparkles, Check, Trash
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { createAirDrawingTracker } from "@/lib/airDrawing";
 
 const SUPPRESSED_GESTURES = new Set(["โรงพยาบาล"]);
 import { useCamera } from "@/hooks/useCamera";
@@ -37,7 +38,7 @@ export default function Translate() {
     const drawingCanvasRef = useRef<HTMLCanvasElement>(null);
 
     const nextMessageIdRef = useRef(1);
-    const prevDrawPointRef = useRef<{ x: number; y: number } | null>(null);
+    const airDrawingTrackerRef = useRef(createAirDrawingTracker());
     const chatEndRef = useRef<HTMLDivElement>(null);
     const isListeningRef = useRef(false);
     const recognitionRef = useRef<any>(null);
@@ -68,12 +69,7 @@ export default function Translate() {
         }
     }, [faceProfile?.emotion]);
 
-    // Prevent double emission within a short time limit
-    const lastEmittedTimeRef = useRef<number>(0);
-    const lastEmittedGestureRef = useRef<string | null>(null);
-    // Pending-commit system: holds gesture candidate until confirmed
-    const pendingGestureRef = useRef<string | null>(null);
-    const commitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const lastHandledConfirmationIdRef = useRef(0);
 
     // Keep draw properties refs updated for requestAnimationFrame loop access
     const isAirDrawingModeRef = useRef(isAirDrawingMode);
@@ -82,6 +78,7 @@ export default function Translate() {
     const isDrawnSomethingRef = useRef(isDrawnSomething);
 
     useEffect(() => { isAirDrawingModeRef.current = isAirDrawingMode; }, [isAirDrawingMode]);
+    useEffect(() => { airDrawingTrackerRef.current.reset(); }, [isAirDrawingMode]);
     useEffect(() => { drawColorRef.current = drawColor; }, [drawColor]);
     useEffect(() => { drawWidthRef.current = drawWidth; }, [drawWidth]);
     useEffect(() => { isDrawnSomethingRef.current = isDrawnSomething; }, [isDrawnSomething]);
@@ -181,67 +178,32 @@ export default function Translate() {
     const {
         classifyFrame,
         currentGesture,
+        confirmedGesture,
         confidence,
-        isHandPresent,
         isLoading: isLoadingClassifier,
         loadError: classifierLoadError,
-        resetBuffer
+        resetBuffer,
+        confirmGesture
     } = useGestureClassifier(isTranslating && !isAirDrawingMode);
 
-    // Helper to commit a pending gesture into chat + TTS
+    // Only a confirmed sign enters the conversation; previews stay on camera.
     const commitGesture = useCallback((gesture: string) => {
         // Defense in depth: never add a temporarily disabled label to the
         // conversation or speak it, even if it bypasses classifier filtering.
         if (SUPPRESSED_GESTURES.has(gesture)) {
-            pendingGestureRef.current = null;
-            resetBuffer();
             return;
         }
 
-        const now = Date.now();
-        const isSameWord = gesture === lastEmittedGestureRef.current;
-        const tooSoon = now - lastEmittedTimeRef.current < 1800;
-        if (isSameWord && tooSoon) return;
-
-        lastEmittedGestureRef.current = gesture;
-        lastEmittedTimeRef.current = now;
-        pendingGestureRef.current = null;
         appendMessage("signer", gesture, undefined, { gender: voiceGender, ageRange: voiceAge, emotion: voiceEmotion });
         speak(gesture, { gender: voiceGender, ageRange: voiceAge, emotion: voiceEmotion });
+    }, [appendMessage, speak, voiceGender, voiceAge, voiceEmotion]);
 
-        // ✅ CRITICAL: Flush the LSTM rolling buffer after commit.
-        // Without this, the next gesture starts on a buffer filled with
-        // 30 frames of the *previous* gesture, biasing the model toward
-        // the old label — causing the "next word follows previous" bug.
-        resetBuffer();
-    }, [appendMessage, speak, voiceGender, voiceAge, voiceEmotion, resetBuffer]);
-
-    // Stage 1: New gesture detected → park it as pending, start 1.5s hold-timer
     useEffect(() => {
-        if (!isTranslating || isAirDrawingMode) return;
-        if (!currentGesture || currentGesture === "ปกติ") return;
-
-        // Cancel any previous timer
-        if (commitTimerRef.current) clearTimeout(commitTimerRef.current);
-
-        pendingGestureRef.current = currentGesture;
-
-        // Commit automatically if the same sign holds for 1.5s
-        commitTimerRef.current = setTimeout(() => {
-            if (pendingGestureRef.current) {
-                commitGesture(pendingGestureRef.current);
-            }
-        }, 1500);
-    }, [currentGesture, isTranslating, isAirDrawingMode, commitGesture]);
-
-    // Stage 2: Hand leaves frame → commit whatever is pending immediately
-    useEffect(() => {
-        if (!isTranslating || isAirDrawingMode) return;
-        if (!isHandPresent && pendingGestureRef.current) {
-            if (commitTimerRef.current) clearTimeout(commitTimerRef.current);
-            commitGesture(pendingGestureRef.current);
-        }
-    }, [isHandPresent, isTranslating, isAirDrawingMode, commitGesture]);
+        if (!isTranslating || isAirDrawingMode || !confirmedGesture) return;
+        if (confirmedGesture.id <= lastHandledConfirmationIdRef.current) return;
+        lastHandledConfirmationIdRef.current = confirmedGesture.id;
+        commitGesture(confirmedGesture.text);
+    }, [confirmedGesture, isTranslating, isAirDrawingMode, commitGesture]);
 
     useEffect(() => {
         return () => {
@@ -257,7 +219,6 @@ export default function Translate() {
 
     useEffect(() => {
         resetBuffer();
-        lastEmittedGestureRef.current = null;
     }, [isTranslating, isAirDrawingMode, resetBuffer]);
 
     // Web Speech synthesis triggers
@@ -277,6 +238,10 @@ export default function Translate() {
         const render = () => {
             if (videoRef.current && canvasRef.current && ctx) {
                 const { results, isFresh } = detectWithFreshness(videoRef.current);
+                if (!isFresh) {
+                    animationFrameId = requestAnimationFrame(render);
+                    return;
+                }
                 ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
 
                 const activeAirDraw = isAirDrawingModeRef.current;
@@ -304,47 +269,44 @@ export default function Translate() {
                             const isDrawingGesture = isIndexExtended && isMiddleFolded && isRingFolded;
 
                             // Convert normalized coordinates to canvas scale (inverted x because of mirror)
-                            const cx = (1 - indexTip.x) * drawingCanvasRef.current.width;
-                            const cy = indexTip.y * drawingCanvasRef.current.height;
+                            const update = airDrawingTrackerRef.current.observe({
+                                point: { x: 1 - indexTip.x, y: indexTip.y },
+                                poseDetected: isDrawingGesture,
+                                isFresh,
+                                atMs: performance.now(),
+                            });
 
                             // Draw indicator circle (cursor) on live skeleton canvas
                             ctx.shadowColor = drawColorRef.current;
-                            ctx.shadowBlur = 15;
+                            ctx.shadowBlur = 4;
                             ctx.fillStyle = isDrawingGesture ? "rgba(255, 255, 255, 0.8)" : "rgba(255, 255, 255, 0.3)";
                             ctx.strokeStyle = drawColorRef.current;
                             ctx.lineWidth = 3;
                             ctx.beginPath();
-                            ctx.arc(indexTip.x * canvasRef.current.width, indexTip.y * canvasRef.current.height, isDrawingGesture ? 14 : 8, 0, 2 * Math.PI);
+                            ctx.arc((1 - (update.cursor?.x ?? 1 - indexTip.x)) * canvasRef.current.width, (update.cursor?.y ?? indexTip.y) * canvasRef.current.height, isDrawingGesture ? 14 : 8, 0, 2 * Math.PI);
                             ctx.fill();
                             ctx.stroke();
                             ctx.shadowBlur = 0; // reset
 
                             // If Pointing Gesture Detected -> Draw on screen
-                            if (isDrawingGesture) {
+                            if (update.mark || update.stroke) {
                                 drawCtx.strokeStyle = drawColorRef.current;
+                                drawCtx.fillStyle = drawColorRef.current;
                                 drawCtx.lineWidth = drawWidthRef.current;
                                 drawCtx.lineCap = "round";
                                 drawCtx.lineJoin = "round";
-
-                                // Add glowing style
-                                drawCtx.shadowColor = drawColorRef.current;
-                                drawCtx.shadowBlur = 6;
-
-                                drawCtx.beginPath();
-                                if (prevDrawPointRef.current) {
-                                    drawCtx.moveTo(prevDrawPointRef.current.x, prevDrawPointRef.current.y);
-                                } else {
-                                    drawCtx.moveTo(cx - 0.1, cy);
+                                if (update.mark) {
+                                    drawCtx.beginPath();
+                                    drawCtx.arc(update.mark.x * drawingCanvasRef.current.width, update.mark.y * drawingCanvasRef.current.height, drawWidthRef.current / 2, 0, Math.PI * 2);
+                                    drawCtx.fill();
                                 }
-                                drawCtx.lineTo(cx, cy);
-                                drawCtx.stroke();
-
-                                // Save current point
-                                prevDrawPointRef.current = { x: cx, y: cy };
-                                setIsDrawnSomething(true);
-                            } else {
-                                // If fingers no longer draw, break the line segment
-                                prevDrawPointRef.current = null;
+                                if (update.stroke) {
+                                    drawCtx.beginPath();
+                                    drawCtx.moveTo(update.stroke.from.x * drawingCanvasRef.current.width, update.stroke.from.y * drawingCanvasRef.current.height);
+                                    drawCtx.lineTo(update.stroke.to.x * drawingCanvasRef.current.width, update.stroke.to.y * drawingCanvasRef.current.height);
+                                    drawCtx.stroke();
+                                }
+                                if (update.started) setIsDrawnSomething(true);
                             }
                         }
                     }
@@ -385,7 +347,7 @@ export default function Translate() {
                     if (isTranslating && !activeAirDraw) {
                         if (isFresh) classifyFrame(null);
                     }
-                    prevDrawPointRef.current = null; // Break line path
+                    if (activeAirDraw) airDrawingTrackerRef.current.observe({ point: null, poseDetected: false, isFresh, atMs: performance.now() });
                 }
             }
 
@@ -475,7 +437,7 @@ export default function Translate() {
             const drawCtx = drawingCanvasRef.current.getContext("2d");
             drawCtx?.clearRect(0, 0, drawingCanvasRef.current.width, drawingCanvasRef.current.height);
             setIsDrawnSomething(false);
-            prevDrawPointRef.current = null;
+            airDrawingTrackerRef.current.reset();
         }
     }, []);
 
@@ -645,18 +607,21 @@ export default function Translate() {
                         </div>
                     </div>
 
-                    {/* GESTURE DETECTED HUD — shows pending gesture (not yet committed) */}
+                    {/* A prediction is a preview until the sign ends or the user confirms it. */}
                     {isTranslating && currentGesture && !isAirDrawingMode && (
-                        <div className="absolute left-4 top-16 z-30 rounded-xl border border-orange-500/20 bg-slate-950/80 px-3 py-2 text-orange-400 backdrop-blur-md shadow-lg max-w-[200px]">
-                            <span className="text-[8px] font-black uppercase tracking-[0.2em] text-white/30">กำลังจดจำ…</span>
+                        <div className="absolute left-4 top-16 z-30 rounded-xl border border-orange-500/20 bg-slate-950/80 px-3 py-2 text-orange-400 backdrop-blur-md shadow-lg max-w-[220px]">
+                            <span className="text-[10px] font-bold text-white/70">คำที่คาดว่าใช่ (ยังไม่ส่ง)</span>
                             <div className="text-base font-bold flex items-center gap-2 mt-0.5">
                                 <span className="text-orange-300">{currentGesture}</span>
                                 <span className="text-[10px] bg-orange-500/20 px-1 py-0.5 rounded font-mono text-orange-300">
                                     {Math.round(confidence * 100)}%
                                 </span>
-                                {/* Pulse dot = still pending, not committed yet */}
                                 <span className="w-2 h-2 rounded-full bg-orange-400 animate-pulse" />
                             </div>
+                            <button type="button" onClick={confirmGesture} className="mt-2 rounded-lg bg-orange-400 px-3 py-1.5 text-xs font-bold text-slate-950 hover:bg-orange-300 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white">
+                                ยืนยันคำนี้
+                            </button>
+                            <p className="mt-1 text-[10px] text-white/70">หรือเอามือออกจากภาพเพื่อส่งอัตโนมัติ</p>
                         </div>
                     )}
 

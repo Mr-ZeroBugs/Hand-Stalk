@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { HandLandmarker, FilesetResolver } from "@mediapipe/tasks-vision";
+import { nextDetectionIntervalMs } from "@/lib/detectionCadence";
 
 export function useHandDetection(enabled: boolean = true) {
     const [landmarker, setLandmarker] = useState<HandLandmarker | null>(null);
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const lastDetectionTimeRef = useRef(0);
+    const detectionDurationRef = useRef(0);
     const lastVideoTimeRef = useRef(-1);
     const lastResultRef = useRef<ReturnType<HandLandmarker["detectForVideo"]> | null>(null);
 
@@ -55,6 +57,7 @@ export function useHandDetection(enabled: boolean = true) {
             lastResultRef.current = null;
             lastVideoTimeRef.current = -1;
             lastDetectionTimeRef.current = 0;
+            detectionDurationRef.current = 0;
         };
     }, [enabled]);
 
@@ -62,7 +65,7 @@ export function useHandDetection(enabled: boolean = true) {
         if (!landmarker || video.readyState < 2) return { results: null, isFresh: false };
 
         const now = performance.now();
-        const minDetectionIntervalMs = 100;
+        const minDetectionIntervalMs = nextDetectionIntervalMs(detectionDurationRef.current);
 
         if (video.currentTime === lastVideoTimeRef.current) {
             return { results: lastResultRef.current, isFresh: false };
@@ -75,6 +78,9 @@ export function useHandDetection(enabled: boolean = true) {
         lastVideoTimeRef.current = video.currentTime;
         lastDetectionTimeRef.current = now;
         lastResultRef.current = landmarker.detectForVideo(video, now);
+        const duration = performance.now() - now;
+        detectionDurationRef.current = detectionDurationRef.current === 0
+            ? duration : detectionDurationRef.current * 0.7 + duration * 0.3;
 
         return { results: lastResultRef.current, isFresh: true };
     }, [landmarker]);

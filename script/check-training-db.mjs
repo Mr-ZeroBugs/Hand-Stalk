@@ -21,7 +21,7 @@ try {
     GROUP BY c.relrowsecurity
   `);
   const table = rows[0];
-  const expected = ["id", "contributor_id", "class_name", "landmarks", "capture_protocol", "capture_duration_ms", "status"];
+  const expected = ["id", "contributor_id", "class_name", "landmarks", "source_frames", "capture_protocol", "capture_duration_ms", "status"];
   const missing = expected.filter(name => !table?.columns?.includes(name));
   if (!table || !table.rls_enabled || missing.length) {
     throw new Error(`training_samples schema incomplete or RLS disabled${missing.length ? `; missing: ${missing.join(", ")}` : ""}`);

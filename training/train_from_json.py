@@ -91,11 +91,12 @@ def load_data():
             contributors.append(contributor)
             protocols.append(protocol)
 
-    print("Capture protocol:", require_single_capture_protocol(protocols))
+    capture_protocol = require_single_capture_protocol(protocols)
+    print("Capture protocol:", capture_protocol)
     if any(contributors) and not all(contributors):
         raise ValueError("Dataset mixes recordings with and without contributor IDs")
     groups = np.array(contributors) if all(contributors) else None
-    return np.array(sequences), np.array(labels), ACTIONS, groups
+    return np.array(sequences), np.array(labels), ACTIONS, groups, capture_protocol
 
 
 def build_model(num_classes):
@@ -114,7 +115,7 @@ def build_model(num_classes):
 
 def train():
     try:
-        X, y, ACTIONS, groups = load_data()
+        X, y, ACTIONS, groups, capture_protocol = load_data()
     except ValueError as error:
         print(f"Invalid dataset: {error}")
         return 1
@@ -185,6 +186,9 @@ def train():
     loss, accuracy = model.evaluate(X_test, y_test, verbose=0)
     with open(MODELS_DIR / "labels.json", "w", encoding="utf-8") as f:
         json.dump([str(action) for action in ACTIONS], f, ensure_ascii=False, indent=2)
+    with open(MODELS_DIR / "capture_metadata.json", "w", encoding="utf-8") as f:
+        json.dump({"captureProtocol": capture_protocol, "sequenceLength": SEQUENCE_LENGTH,
+                   "features": NO_FEATURES}, f, ensure_ascii=False, indent=2)
     print(f"Final Test Loss: {loss:.4f}")
     print(f"Final Test Accuracy: {accuracy * 100:.2f}%")
     print(f"Model saved to {MODELS_DIR / 'gesture_lstm.keras'}")

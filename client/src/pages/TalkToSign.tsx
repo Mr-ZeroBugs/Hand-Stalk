@@ -119,7 +119,7 @@ export default function TalkToSign() {
                     <div className="flex items-center gap-2">
                         <Database className="w-4 h-4" style={{ color: "oklch(52% 0.012 222)" }} />
                         <span className="text-[10px] font-black uppercase tracking-[0.24em]" style={{ color: "oklch(52% 0.012 222)" }}>
-                            Handstalk · คลังภาษามือไทย
+                            Sign Talk · คลังภาษามือไทย
                         </span>
                         <div className="ml-auto flex items-center gap-3">
                             {/* External source badge */}

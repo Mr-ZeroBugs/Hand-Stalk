@@ -47,10 +47,10 @@ export default function AppShell({ children }: PropsWithChildren) {
                     <div className="flex items-center gap-2">
                         <img
                             src="/Logo.png"
-                            alt="Handstalk Logo"
+                            alt="Sign Talk"
                             className="h-8 w-8 md:h-9 md:w-9 object-contain rounded-lg"
                         />
-                        <span className="hidden font-black text-xs md:text-sm tracking-[0.22em] uppercase text-slate-800 sm:inline">Handstalk</span>
+                        <span className="hidden font-black text-xs md:text-sm tracking-[0.12em] uppercase text-slate-800 sm:inline">Sign Talk</span>
                     </div>
 
                     <nav className="flex items-center gap-1.5">

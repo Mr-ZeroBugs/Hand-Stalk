@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { extractHandFeatures } from "./handFeatures";
+import { extractHandFeatures, extractAbsoluteHandFeatures } from "./handFeatures";
 
 function hand(fingerOffset: number) {
   return Array.from({ length: 21 }, (_, index) => ({
@@ -36,4 +36,16 @@ test("one-hand features retain a zero-padded second hand", () => {
 
   assert.equal(features.length, 126);
   assert.ok(features.slice(63).every(value => value === 0));
+});
+
+test("source observations retain absolute wrist position for future boundary and location features", () => {
+  const original = hand(0.01);
+  const moved = original.map(point => ({ ...point, x: point.x + 0.2 }));
+  const relativeOriginal = extractHandFeatures({ landmarks: [original] });
+  const relativeMoved = extractHandFeatures({ landmarks: [moved] });
+  const absoluteMoved = extractAbsoluteHandFeatures({ landmarks: [moved] });
+
+  assert.deepEqual(relativeOriginal, relativeMoved);
+  assert.ok(Math.abs(absoluteMoved[0] - 0.4) < 1e-10);
+  assert.equal(absoluteMoved.length, 126);
 });
