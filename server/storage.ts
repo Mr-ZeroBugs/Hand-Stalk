@@ -1,4 +1,4 @@
-import { users, type InsertUser, type User } from "@shared/schema";
+import { users, type InsertUser, type User } from "../shared/schema.js";
 import { eq } from "drizzle-orm";
 
 export interface IStorage {

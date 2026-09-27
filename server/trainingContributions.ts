@@ -2,7 +2,7 @@ import type { Express, Request } from "express";
 import { timingSafeEqual } from "crypto";
 import { and, asc, eq, lte } from "drizzle-orm";
 import { z } from "zod";
-import { trainingSamples } from "@shared/schema";
+import { trainingSamples } from "../shared/schema.js";
 
 const sampleSchema = z.object({
   id: z.string().uuid(),
