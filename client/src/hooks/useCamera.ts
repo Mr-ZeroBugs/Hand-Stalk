@@ -16,7 +16,11 @@ export function useCamera() {
                 },
                 audio: false
             });
-            setStream(mediaStream);
+            setError(null);
+            setStream(currentStream => {
+                currentStream?.getTracks().forEach(track => track.stop());
+                return mediaStream;
+            });
             if (videoRef.current) {
                 videoRef.current.srcObject = mediaStream;
             }

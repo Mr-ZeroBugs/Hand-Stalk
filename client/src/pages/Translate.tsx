@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import {
-    Loader2, Mic, MicOff, RefreshCw, Volume2, Palette, Eraser, Send,
+    Loader2, Camera, Mic, MicOff, RefreshCw, Volume2, Palette, Eraser, Send,
     Smile, User, Baby, Clock, Sparkles, Check, Trash
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+
+const SUPPRESSED_GESTURES = new Set(["โรงพยาบาล"]);
 import { useCamera } from "@/hooks/useCamera";
 import { useHandDetection } from "@/hooks/useHandDetection";
 import { useTextToSpeech, SpeechConfig } from "@/hooks/useTextToSpeech";
@@ -24,8 +26,8 @@ type ChatMessage = {
 };
 
 export default function Translate() {
-    const { stream, startCamera, stopCamera, videoRef } = useCamera();
-    const { isLoading: isLoadingModel, detect } = useHandDetection();
+    const { stream, error: cameraError, startCamera, stopCamera, videoRef } = useCamera();
+    const { isLoading: isLoadingModel, error: handDetectionError, detectWithFreshness } = useHandDetection(!!stream);
 
     const { speak } = useTextToSpeech();
     const { faceProfile, startContinuous, stopContinuous, isLoadingModels: isLoadingFaceModels } = useEmotionDetection();
@@ -42,7 +44,9 @@ export default function Translate() {
 
     // States
     const [isTranslating, setIsTranslating] = useState(false);
+    const [isFaceEmotionEnabled, setIsFaceEmotionEnabled] = useState(false);
     const [isHearingListening, setIsHearingListening] = useState(false);
+    const [speechError, setSpeechError] = useState<string | null>(null);
     const [hearingResponse, setHearingResponse] = useState("");
     const [messages, setMessages] = useState<ChatMessage[]>([]);
 
@@ -139,32 +143,13 @@ export default function Translate() {
         }
     }, [videoRef, isAnalyzingFace]);
 
-    // Trigger face analysis automatically 4 seconds after camera starts
+    // Facial emotion analysis is optional and off until the user enables it.
     useEffect(() => {
-        if (stream && !faceAnalysisResult && !isAnalyzingFace) {
-            const timer = setTimeout(() => {
-                runFaceAnalysis();
-            }, 4000);
-            return () => clearTimeout(timer);
+        if (stream && videoRef.current && isFaceEmotionEnabled) {
+            startContinuous(videoRef.current, 2500);
         }
-    }, [stream, faceAnalysisResult, runFaceAnalysis, isAnalyzingFace]);
-
-    // Start face-api continuous emotion detection when camera is ready
-    useEffect(() => {
-        if (stream && videoRef.current) {
-            const timer = setTimeout(() => {
-                if (videoRef.current) {
-                    startContinuous(videoRef.current, 2500); // update every 2.5s
-                }
-            }, 5000); // wait 5s for video to stabilize
-            return () => {
-                clearTimeout(timer);
-                stopContinuous();
-            };
-        } else {
-            stopContinuous();
-        }
-    }, [stream, videoRef, startContinuous, stopContinuous]);
+        return () => stopContinuous();
+    }, [stream, videoRef, startContinuous, stopContinuous, isFaceEmotionEnabled]);
 
 
     const appendMessage = useCallback((
@@ -205,6 +190,14 @@ export default function Translate() {
 
     // Helper to commit a pending gesture into chat + TTS
     const commitGesture = useCallback((gesture: string) => {
+        // Defense in depth: never add a temporarily disabled label to the
+        // conversation or speak it, even if it bypasses classifier filtering.
+        if (SUPPRESSED_GESTURES.has(gesture)) {
+            pendingGestureRef.current = null;
+            resetBuffer();
+            return;
+        }
+
         const now = Date.now();
         const isSameWord = gesture === lastEmittedGestureRef.current;
         const tooSoon = now - lastEmittedTimeRef.current < 1800;
@@ -251,7 +244,6 @@ export default function Translate() {
     }, [isHandPresent, isTranslating, isAirDrawingMode, commitGesture]);
 
     useEffect(() => {
-        startCamera();
         return () => {
             stopCamera();
             isListeningRef.current = false;
@@ -261,7 +253,7 @@ export default function Translate() {
                 } catch (e) { }
             }
         };
-    }, [startCamera, stopCamera]);
+    }, [stopCamera]);
 
     useEffect(() => {
         resetBuffer();
@@ -284,14 +276,14 @@ export default function Translate() {
 
         const render = () => {
             if (videoRef.current && canvasRef.current && ctx) {
-                const results = detect(videoRef.current);
+                const { results, isFresh } = detectWithFreshness(videoRef.current);
                 ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
 
                 const activeAirDraw = isAirDrawingModeRef.current;
 
                 if (results?.landmarks && results.landmarks.length > 0) {
                     // Inference
-                    if (isTranslating && !activeAirDraw) {
+                    if (isTranslating && !activeAirDraw && isFresh) {
                         classifyFrame(results);
                     }
 
@@ -391,7 +383,7 @@ export default function Translate() {
                 } else {
                     // No hand visible
                     if (isTranslating && !activeAirDraw) {
-                        classifyFrame(null);
+                        if (isFresh) classifyFrame(null);
                     }
                     prevDrawPointRef.current = null; // Break line path
                 }
@@ -402,12 +394,15 @@ export default function Translate() {
 
         render();
         return () => cancelAnimationFrame(animationFrameId);
-    }, [stream, detect, videoRef, isTranslating, classifyFrame]);
+    }, [stream, detectWithFreshness, videoRef, isTranslating, classifyFrame]);
 
     // STT Microphone responding for speaker
     const toggleHearingSpeech = useCallback(() => {
         const SRClass = (window as any).webkitSpeechRecognition || (window as any).SpeechRecognition;
-        if (!SRClass) return;
+        if (!SRClass) {
+            setSpeechError("เบราว์เซอร์นี้ยังไม่รองรับการถอดเสียงพูด กรุณาพิมพ์ข้อความแทน");
+            return;
+        }
 
         if (isListeningRef.current) {
             isListeningRef.current = false;
@@ -429,12 +424,18 @@ export default function Translate() {
         recognition.interimResults = false;
 
         recognition.onstart = () => {
+            setSpeechError(null);
             setIsHearingListening(true);
             isListeningRef.current = true;
         };
 
         recognition.onerror = (event: any) => {
             console.error("Speech recognition error:", event.error);
+            isListeningRef.current = false;
+            setIsHearingListening(false);
+            setSpeechError(event.error === "not-allowed" || event.error === "service-not-allowed"
+                ? "ไมโครโฟนถูกปฏิเสธ กรุณาอนุญาตสิทธิ์ไมค์ในเบราว์เซอร์ หรือพิมพ์ข้อความแทน"
+                : "ถอดเสียงพูดไม่สำเร็จ กรุณาลองใหม่หรือพิมพ์ข้อความแทน");
         };
 
         recognition.onend = () => {
@@ -454,7 +455,7 @@ export default function Translate() {
             if (event.results && event.results.length > 0) {
                 const text = event.results[0][0].transcript;
                 if (text && text.trim()) {
-                    setHearingResponse(text);
+                    setHearingResponse("");
                     appendMessage("speaker", text);
                 }
             }
@@ -464,6 +465,7 @@ export default function Translate() {
             recognition.start();
         } catch (e) {
             console.error("Failed to start recognition:", e);
+            setSpeechError("เปิดไมโครโฟนไม่สำเร็จ กรุณาตรวจสิทธิ์ไมค์แล้วลองใหม่");
         }
     }, [appendMessage]);
 
@@ -493,7 +495,7 @@ export default function Translate() {
         <div className="fixed inset-x-0 bottom-0 top-[72px] overflow-hidden bg-slate-950 font-sans">
 
             {/* Heavy Model Loading backdrop */}
-            {(isLoadingModel || (isTranslating && isLoadingClassifier)) && (
+            {(stream && (isLoadingModel || (isTranslating && isLoadingClassifier))) && (
                 <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/85 backdrop-blur-md">
                     <div className="text-center space-y-4">
                         <Loader2 className="h-12 w-12 animate-spin text-sky-400 mx-auto" />
@@ -518,6 +520,22 @@ export default function Translate() {
                         muted
                         className="absolute inset-0 h-full w-full object-cover scale-x-[-1]"
                     />
+
+                    {!stream && (
+                        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 px-6 text-center text-white">
+                            <Camera className="h-9 w-9 text-sky-300" aria-hidden="true" />
+                            <p className="text-lg font-bold">เปิดกล้องเมื่อพร้อมแปลภาษามือ</p>
+                            <p className="max-w-sm text-sm text-slate-300">แชตและเสียงพูดยังใช้ได้โดยไม่เปิดกล้อง ระบบจะขอสิทธิ์กล้องเมื่อคุณกดปุ่มนี้เท่านั้น</p>
+                            <button type="button" onClick={() => startCamera()} className="rounded-xl bg-sky-500 px-5 py-3 text-sm font-bold text-slate-950 hover:bg-sky-400 focus-visible:outline focus-visible:outline-2 focus-visible:outline-white">เปิดกล้อง</button>
+                            {cameraError && <p role="alert" className="text-sm text-red-200">เปิดกล้องไม่สำเร็จ: {cameraError}</p>}
+                        </div>
+                    )}
+                    {stream && handDetectionError && (
+                        <p role="alert" className="absolute inset-x-4 top-20 z-40 rounded-xl bg-red-950/90 p-3 text-sm text-red-100">{handDetectionError} ปิดกล้องแล้วเปิดอีกครั้งเพื่อลองใหม่</p>
+                    )}
+                    {stream && isTranslating && classifierLoadError && (
+                        <p role="alert" className="absolute inset-x-4 top-36 z-40 rounded-xl bg-red-950/90 p-3 text-sm text-red-100">โหลดโมเดลแปลภาษาไม่สำเร็จ: {classifierLoadError}</p>
+                    )}
 
                     {/* Hand Landmarks Canvas Overlay */}
                     <canvas
@@ -608,14 +626,22 @@ export default function Translate() {
                                 </button>
                             )}
 
-                            <button
+                            {stream && (
+                                <button type="button" onClick={() => setIsFaceEmotionEnabled(current => !current)}
+                                    aria-pressed={isFaceEmotionEnabled}
+                                    className="flex h-9 px-3 items-center rounded-xl border border-white/10 bg-black/40 text-xs font-bold text-white hover:bg-black/60">
+                                    {isFaceEmotionEnabled ? "ปิดวิเคราะห์อารมณ์" : "วิเคราะห์อารมณ์"}
+                                </button>
+                            )}
+
+                            {stream && <button
                                 type="button"
                                 onClick={() => startCamera()}
                                 className="flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-black/40 text-white backdrop-blur-md transition hover:bg-black/60"
                                 title="สลับกล้อง"
                             >
                                 <RefreshCw className="h-3.5 w-3.5" />
-                            </button>
+                            </button>}
                         </div>
                     </div>
 
@@ -687,8 +713,9 @@ export default function Translate() {
                             <button
                                 type="button"
                                 onClick={() => setIsTranslating(!isTranslating)}
+                                disabled={!stream || isLoadingModel || !!handDetectionError}
                                 className={cn(
-                                    "flex-1 inline-flex h-12 items-center justify-center rounded-xl px-5 text-sm font-black text-white transition-all shadow-lg",
+                                    "flex-1 inline-flex h-12 items-center justify-center rounded-xl px-5 text-sm font-black text-white transition-all shadow-lg disabled:opacity-40",
                                     isTranslating
                                         ? "bg-orange-500 hover:bg-orange-600 shadow-orange-500/25"
                                         : "bg-slate-900 hover:bg-slate-800 shadow-slate-950/25"
@@ -726,14 +753,14 @@ export default function Translate() {
                         <div>
                             <h2 className="text-xs font-black text-slate-800 tracking-wider uppercase flex items-center gap-2">
                                 <Sparkles className="w-4 h-4 text-orange-400" />
-                                Two-Way Conversation Feed
+                                บทสนทนาสองทาง
                             </h2>
                             <p className="text-[10px] text-slate-500 mt-0.5">ระบบคุยสองทาง แปลภาษามือและถอดความเสียงพูด</p>
                         </div>
 
                         <div className="flex gap-2">
                             <span className="text-[10px] text-slate-600 font-bold bg-slate-100 px-3 py-1 rounded-full border border-slate-200/50">
-                                {messages.length} messages
+                                {messages.length} ข้อความ
                             </span>
                         </div>
                     </div>
@@ -748,7 +775,7 @@ export default function Translate() {
                                 <div className="max-w-[280px]">
                                     <p className="text-xs font-bold text-slate-700">ไม่มีบทสนทนาในขณะนี้</p>
                                     <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">
-                                        เมื่อผู้ป่วยจำลองภาษามือระบบจะพิมพ์เข้าจอแชททันที หรือเปิดไมโครโฟนเพื่อส่งเสียงตอบกลับ
+                                        เมื่อผู้ใช้แสดงภาษามือ ระบบจะแสดงข้อความในแชต หรือกดไมโครโฟนเพื่อพูดตอบกลับได้
                                     </p>
                                 </div>
                             </div>
@@ -921,7 +948,7 @@ export default function Translate() {
                                     type="text"
                                     placeholder={
                                         isHearingListening
-                                            ? "กำลังฟังเสียงพูดของคุณคนธรรมดา..."
+                                            ? "กำลังฟังเสียงพูด..."
                                             : "พิมพ์ข้อความ หรือกดปุ่มไมค์เพื่อพูดคุยตอบกลับ..."
                                     }
                                     value={hearingResponse}
@@ -964,10 +991,11 @@ export default function Translate() {
                             >
                                 {isHearingListening ? <MicOff className="w-4 h-4 text-white" /> : <Mic className="w-4 h-4 text-slate-500" />}
                                 <span className="hidden sm:inline">
-                                    {isHearingListening ? "กำลังอัด" : "พูดคุย"}
+                                    {isHearingListening ? "หยุดฟัง" : "พูดคุย"}
                                 </span>
                             </button>
                         </div>
+                        {speechError && <p role="alert" className="mt-2 text-sm text-red-700">{speechError}</p>}
                     </div>
 
                 </div>

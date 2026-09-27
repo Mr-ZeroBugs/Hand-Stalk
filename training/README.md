@@ -29,7 +29,9 @@ python collect_data.py
 - The script will guide you class-by-class.
 - For each class (e.g. `hurt`, `medicine`), it will prompt you to perform the gesture.
 - It records 30 frames (~1 second) for each sample. 
-- You need to collect **30 samples** per gesture class to get reliable results.
+- There is no fixed sample count that guarantees reliable recognition. Collect
+  examples from several people and sessions, then evaluate on contributors who
+  were held out from training.
 - Press `q` to quit anytime. You can resume data collection later, and it will skip already recorded samples.
 
 ### 2. Train the Model
@@ -41,12 +43,79 @@ python train_model.py
 ```
 
 - This script loads the saved data from `data/`.
-- It performs data augmentation (adds noise, shifts coordinates) to make the model robust.
+- It partitions original recordings before augmenting only the training split.
+  Missing-hand zero padding is preserved.
 - It trains a lightweight LSTM model using Keras.
 - The best model will be saved as `training/models/gesture_lstm.keras`.
 - The class order will be saved as `training/models/labels.json`.
 
-If your samples were created by the web UI, click `ส่งออก dataset` on `/training`, then put the downloaded file at `training/data/dataset.json`. The web page only collects and exports data; it does not train the model.
+If your samples were created by the web UI, click `ส่งออก dataset` on `/training`, then put the downloaded file at `training/data/dataset.json`. The page collects and can submit recordings to a configured central database, but it does not train or publish a model in the browser.
+
+New web recordings use 30 *fresh* detector observations in roughly three seconds
+(accepted window: 2.4–6 seconds); the live classifier uses the same observation
+window. The trainer refuses to mix these `fresh-30-v2` samples with older
+variable-duration samples in one run. This does not make the current deployed
+model more accurate by itself: retrain and evaluate a candidate on held-out
+contributors before replacing it.
+
+### Shared collection on Vercel
+
+Supabase can supply the persistent PostgreSQL database; you do not need to
+install PostgreSQL yourself. From the repository root, run the guided setup:
+
+```bash
+bash script/setup-supabase-vercel.sh
+```
+
+It walks through creating a Supabase project, running the SQL in Supabase's SQL
+Editor, copying the **Transaction pooler** connection URI, configuring
+`DATABASE_URL`, `SIGNTALK_TRAINING_INVITES`, and
+`SIGNTALK_TRAINING_ADMIN_TOKEN` as server-only Vercel environment variables,
+and checking the new deployment. The wizard writes local values to ignored
+`.env.local`; never put passwords or tokens in Git or public `VITE_` variables.
+The SQL enables row-level security with no public policies, so browser users
+cannot bypass the site's invite-gated Express API through Supabase's Data API.
+Account creation, the SQL editor, and the Vercel deployment require your own
+account access; the script does not provision them automatically.
+After setup, `node script/check-training-db.mjs` checks the local connection,
+table shape, and RLS without changing data. After two people have uploaded,
+`node script/check-training-contributions.mjs https://<site>` checks that two
+distinct contributors are visible to the admin API. These checks do not
+approve samples or train a model.
+
+The shared contribution workflow needs a persistent PostgreSQL `DATABASE_URL` and the
+`training_samples` table. Review and apply the additive SQL migration at
+`migrations/0001_training_samples.sql` against the intended database before inviting
+anyone. Do not run a broad schema push against a production database without reviewing
+its proposed changes. Set `SIGNTALK_TRAINING_INVITES` to a JSON object of
+distinct, long random invite codes mapped to stable contributor IDs, for example
+`{"a-unique-secret-at-least-16-characters":"signer-01"}`. Keep codes private and use
+one code per person. The browser does not save the invite code.
+
+The `/training` page collects locally; each friend must check the consent box and press
+“ส่งตัวอย่างใหม่” to upload. Uploaded samples start as `pending`. An admin with
+`SIGNTALK_TRAINING_ADMIN_TOKEN` can list and review them using:
+
+```bash
+curl -H 'x-training-admin-token: <admin-token>' 'https://<site>/api/training/admin/contributions?status=pending'
+curl -X PATCH -H 'Content-Type: application/json' -H 'x-training-admin-token: <admin-token>' -d '{"status":"approved"}' 'https://<site>/api/training/admin/contributions/<sample-id>'
+```
+
+After review, download approved examples in pages into a new, non-existing output file:
+
+```bash
+node script/export-approved-training.mjs https://<site> training/data/reviewed-dataset.json
+```
+
+Set `SIGNTALK_DATASET_FILE=training/data/reviewed-dataset.json` before running
+`train_from_json.py`. With contributor IDs, the script
+holds out entire people for validation and test. Do not combine reviewed records with
+legacy records lacking contributor IDs; the script rejects mixed identity metadata.
+The trainer also rejects mixed capture protocols. At least three contributors
+are required for a signer-held-out split; two people are sufficient only for an
+initial upload/review/export transport test.
+Training runs on a separate machine, not inside a Vercel Function. Promote a candidate
+model to the live site only after checking its independent test results.
 
 Use:
 

@@ -1,0 +1,13 @@
+/*
+!api/
+!client/
+!server/
+!shared/
+!script/
+!package.json
+!package-lock.json
+!vite.config.ts
+!tsconfig.json
+!tailwind.config.ts
+!postcss.config.js
+!vercel.json

@@ -5,12 +5,15 @@ server/public
 vite.config.ts.*
 *.tar.gz
 .env
+.env.local
+.env.*.local
 
 # Python virtual environment (very large, should not be in git)
 training/.venv/
 training/__pycache__/
 training/**/__pycache__/
 training/**/*.pyc
+training/runs/
 
 # Large binary / model files — use Git LFS if needed
 *.keras

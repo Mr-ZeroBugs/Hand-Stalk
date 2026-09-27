@@ -1,4 +1,4 @@
-import "dotenv/config";
+import "./loadEnv.js";
 import express, { type Request, Response, NextFunction } from "express";
 import { registerRoutes } from "./routes.js";
 import { serveStatic } from "./static.js";
@@ -38,22 +38,11 @@ export function log(message: string, source = "express") {
 app.use((req, res, next) => {
   const start = Date.now();
   const path = req.path;
-  let capturedJsonResponse: Record<string, any> | undefined = undefined;
-
-  const originalResJson = res.json;
-  res.json = function (bodyJson, ...args) {
-    capturedJsonResponse = bodyJson;
-    return originalResJson.apply(res, [bodyJson, ...args]);
-  };
 
   res.on("finish", () => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-      }
-
       log(logLine);
     }
   });
@@ -79,7 +68,8 @@ export const appSetup = (async () => {
   });
 
   if (process.env.NODE_ENV === "production") {
-    serveStatic(app);
+    // Vercel serves the static build separately from this API function.
+    if (!process.env.VERCEL) serveStatic(app);
   } else {
     const { setupVite } = await import("./vite.js");
     await setupVite(httpServer, app);

@@ -18,17 +18,18 @@ import numpy as np
 import os
 import json
 import sys
-from sklearn.model_selection import train_test_split
+from pathlib import Path
 from tensorflow.keras.utils import to_categorical
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout
 from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
 from config import DATA_PATH, MODELS_DIR, SEQUENCE_LENGTH, NO_FEATURES
+from data_pipeline import prepare_datasets, require_single_capture_protocol
 
 
 def load_data():
     classes_file = DATA_PATH / "classes.json"
-    dataset_file = DATA_PATH / "dataset.json"
+    dataset_file = Path(os.environ.get("SIGNTALK_DATASET_FILE", DATA_PATH / "dataset.json"))
     if dataset_file.exists():
         with open(dataset_file, "r", encoding="utf-8") as f:
             dataset = json.load(f)
@@ -37,7 +38,7 @@ def load_data():
         for sample in dataset.get("samples", []):
             class_name = sample.get("className")
             if class_name in grouped_samples:
-                grouped_samples[class_name].append(sample.get("landmarks", []))
+                grouped_samples[class_name].append(sample)
         ACTIONS = [action for action in declared_actions if grouped_samples[action]]
         grouped_samples = {action: grouped_samples[action] for action in ACTIONS}
         print(f"Loading dataset.json with {len(dataset.get('samples', []))} samples...")
@@ -50,7 +51,7 @@ def load_data():
         sys.exit(1)
 
     label_map = {label: num for num, label in enumerate(ACTIONS)}
-    sequences, labels = [], []
+    sequences, labels, contributors, protocols = [], [], [], []
 
     print("Loading datasets from JSON...")
     for action in ACTIONS:
@@ -67,7 +68,10 @@ def load_data():
         print(f" - Found {len(samples)} samples for action: '{action}'")
 
         for sample in samples:
-            arr = np.array(sample, dtype=np.float32)
+            landmarks = sample.get("landmarks", []) if isinstance(sample, dict) else sample
+            contributor = sample.get("contributorId") if isinstance(sample, dict) else None
+            protocol = sample.get("captureProtocol") if isinstance(sample, dict) else None
+            arr = np.array(landmarks, dtype=np.float32)
             # Ensure shape is (SEQUENCE_LENGTH, NO_FEATURES)
             if arr.shape[0] < SEQUENCE_LENGTH:
                 # Pad with zeros if too few frames
@@ -84,39 +88,14 @@ def load_data():
 
             sequences.append(arr)
             labels.append(label_map[action])
+            contributors.append(contributor)
+            protocols.append(protocol)
 
-    return np.array(sequences), np.array(labels), ACTIONS
-
-
-def augment_data(X, y):
-    """Adds diverse augmentation to reduce overfitting."""
-    print("Performing data augmentation...")
-    X_aug, y_aug = list(X), list(y)
-
-    for i in range(len(X)):
-        # 1. Gaussian noise (simulates sensor jitter)
-        noise = np.random.normal(0, 0.025, X[i].shape).astype(np.float32)
-        X_aug.append(X[i] + noise)
-        y_aug.append(y[i])
-
-        # 2. Global translation (hand at different screen positions)
-        shift = np.random.uniform(-0.05, 0.05, (1, NO_FEATURES)).astype(np.float32)
-        X_aug.append(X[i] + shift)
-        y_aug.append(y[i])
-
-        # 3. Scale (hand closer/farther from camera)
-        scale = np.random.uniform(0.85, 1.15)
-        X_aug.append((X[i] * scale).astype(np.float32))
-        y_aug.append(y[i])
-
-        # 4. Temporal dropout (randomly zero out some frames, simulates occlusion)
-        drop_mask = np.ones_like(X[i])
-        drop_frames = np.random.choice(X[i].shape[0], size=max(1, X[i].shape[0] // 6), replace=False)
-        drop_mask[drop_frames] = 0
-        X_aug.append((X[i] * drop_mask).astype(np.float32))
-        y_aug.append(y[i])
-
-    return np.array(X_aug), np.array(y_aug)
+    print("Capture protocol:", require_single_capture_protocol(protocols))
+    if any(contributors) and not all(contributors):
+        raise ValueError("Dataset mixes recordings with and without contributor IDs")
+    groups = np.array(contributors) if all(contributors) else None
+    return np.array(sequences), np.array(labels), ACTIONS, groups
 
 
 def build_model(num_classes):
@@ -134,7 +113,11 @@ def build_model(num_classes):
 
 
 def train():
-    X, y, ACTIONS = load_data()
+    try:
+        X, y, ACTIONS, groups = load_data()
+    except ValueError as error:
+        print(f"Invalid dataset: {error}")
+        return 1
     if len(X) == 0:
         print("Error: No training data found. Collect data first.")
         sys.exit(1)
@@ -143,26 +126,22 @@ def train():
     print(f"Classes: {ACTIONS}")
     print(f"Class distribution: {dict(zip(ACTIONS, [sum(y == i) for i in range(len(ACTIONS))]))}")
 
-    # Data Augmentation
-    X, y = augment_data(X, y)
-
-    # Convert labels to one-hot
-    y = to_categorical(y, num_classes=len(ACTIONS))
-
-    # Split dataset
     try:
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.2, random_state=42,
-            stratify=np.argmax(y, axis=1)
-        )
-    except ValueError:
-        # stratification fails if too few samples per class
-        X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.2, random_state=42
-        )
+        datasets = prepare_datasets(X, y, groups=groups)
+    except ValueError as error:
+        print(f"Cannot create independent training, validation and test sets: {error}")
+        return 1
 
-    print(f"Train set size: {X_train.shape}")
-    print(f"Test/Val set size: {X_test.shape}")
+    X_train = datasets.train_x
+    X_val = datasets.val_x
+    X_test = datasets.test_x
+    y_train = to_categorical(datasets.train_y, num_classes=len(ACTIONS))
+    y_val = to_categorical(datasets.val_y, num_classes=len(ACTIONS))
+    y_test = to_categorical(datasets.test_y, num_classes=len(ACTIONS))
+    print(f"Train set (augmented originals): {X_train.shape}")
+    print(f"Validation set (untouched originals): {X_val.shape}")
+    print(f"Independent test set (untouched originals): {X_test.shape}")
+    print("Evaluation split:", "held-out contributors" if groups is not None else "held-out recordings only (no contributor IDs)")
 
     # Build Keras LSTM model
     model = build_model(len(ACTIONS))
@@ -197,7 +176,7 @@ def train():
         y_train,
         epochs=epochs,
         batch_size=min(32, len(X_train)),
-        validation_data=(X_test, y_test),
+        validation_data=(X_val, y_val),
         callbacks=[early_stop, checkpoint],
         verbose=1
     )

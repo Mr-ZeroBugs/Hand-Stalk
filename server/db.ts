@@ -10,5 +10,12 @@ if (!process.env.DATABASE_URL) {
   );
 }
 
-export const pool = new Pool({ connectionString: process.env.DATABASE_URL });
+// Each Vercel function instance owns its own pool. Keep it small when using
+// Supabase's transaction pooler so bursts do not multiply idle connections.
+export const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  max: process.env.VERCEL ? 2 : 10,
+  connectionTimeoutMillis: 5000,
+  idleTimeoutMillis: 10000,
+});
 export const db = drizzle(pool, { schema });

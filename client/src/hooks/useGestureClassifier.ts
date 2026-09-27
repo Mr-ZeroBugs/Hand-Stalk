@@ -1,6 +1,8 @@
 import { useEffect, useState, useRef, useCallback } from "react";
 import * as tf from "@tensorflow/tfjs";
 import { loadGestureModel } from "@/lib/gestureModelLoader";
+import { extractHandFeatures } from "@/lib/handFeatures";
+import { assessGestureWindow, GESTURE_WINDOW_FRAMES } from "@/lib/gestureWindow";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const FALLBACK_ACTIONS = [
@@ -11,13 +13,17 @@ const FALLBACK_ACTIONS = [
     'ตรงนี้', 'ขอโทษ', 'ไม่เข้าใจ', 'ปกติ'
 ];
 
-const SEQUENCE_LENGTH = 30;          // Frames per inference window
+const SEQUENCE_LENGTH = GESTURE_WINDOW_FRAMES;
 const NUM_FEATURES = 126;          // 21 landmarks × 3 coords × 2 hands
 const CONFIDENCE_THRESHOLD = 0.85;   // Minimum softmax confidence to consider
 const VOTE_WINDOW = 8;            // Sliding-window size for majority vote
 const VOTE_RATIO = 0.75;         // Fraction of window that must agree
 const COOLDOWN_MS = 800;          // Minimum ms between emitting the same gesture
 const HOLD_MS = 500;          // How long to keep currentGesture after hand leaves
+
+// Keep model labels intact (its output dimension depends on them), while
+// temporarily suppressing labels that are not ready to be shown to users.
+const SUPPRESSED_GESTURES = new Set(["โรงพยาบาล"]);
 
 // ─── Hook ─────────────────────────────────────────────────────────────────────
 export function useGestureClassifier(isActive: boolean = true) {
@@ -35,6 +41,7 @@ export function useGestureClassifier(isActive: boolean = true) {
     // ── Refs ───────────────────────────────────────────────────────────────
     /** Rolling 30-frame feature buffer fed to LSTM */
     const bufferRef = useRef<number[][]>([]);
+    const windowTimesRef = useRef<number[]>([]);
     /** Skip counter so we infer every 2nd frame (~15 Hz at 30fps) */
     const frameSkipRef = useRef<number>(0);
     /** Sliding window of recent raw predictions for majority voting */
@@ -55,6 +62,10 @@ export function useGestureClassifier(isActive: boolean = true) {
 
     // ── Load TF.js model ───────────────────────────────────────────────────
     useEffect(() => {
+        if (!isActive || model) {
+            setIsLoading(false);
+            return;
+        }
         let isMounted = true;
 
         async function loadModel() {
@@ -100,7 +111,7 @@ export function useGestureClassifier(isActive: boolean = true) {
 
         loadModel();
         return () => { isMounted = false; };
-    }, []);
+    }, [isActive, model]);
 
     // ── Core: classify one MediaPipe result frame ──────────────────────────
     const classifyFrame = useCallback((results: any) => {
@@ -118,6 +129,7 @@ export function useGestureClassifier(isActive: boolean = true) {
             // Hand left frame: flush buffer & vote window so the *next* gesture
             // starts clean (prevents buffer contamination / label bleeding).
             bufferRef.current = [];
+            windowTimesRef.current = [];
             frameSkipRef.current = 0;
             voteWindowRef.current = [];
             setIsHandPresent(false);
@@ -143,26 +155,28 @@ export function useGestureClassifier(isActive: boolean = true) {
         }
 
         // 2. Extract & wrist-relative-normalize landmarks → flat feature vector
-        const features: number[] = [];
-        for (const hand of results.landmarks) {
-            const wrist = hand[0];
-            if (wrist) {
-                for (const lm of hand) {
-                    features.push(lm.x - wrist.x, lm.y - wrist.y, lm.z - wrist.z);
-                }
-            }
-        }
-        // Pad to NUM_FEATURES if only 1 hand detected
-        while (features.length < NUM_FEATURES) features.push(0.0);
-        const frame = features.slice(0, NUM_FEATURES);
+        const frame = extractHandFeatures(results);
 
         // 3. Maintain rolling 30-frame buffer
         bufferRef.current.push(frame);
-        if (bufferRef.current.length > SEQUENCE_LENGTH) bufferRef.current.shift();
+        windowTimesRef.current.push(performance.now());
+        if (bufferRef.current.length > SEQUENCE_LENGTH) {
+            bufferRef.current.shift();
+            windowTimesRef.current.shift();
+        }
+
+        const windowStatus = assessGestureWindow(windowTimesRef.current);
+        if (windowStatus === "too-slow") {
+            bufferRef.current = [frame];
+            windowTimesRef.current = [performance.now()];
+            voteWindowRef.current = [];
+            return;
+        }
+        if (windowStatus !== "ready") return;
 
         // 4. Run inference every 2nd frame once buffer is full (~15 Hz)
         frameSkipRef.current++;
-        if (frameSkipRef.current < 2 || bufferRef.current.length < SEQUENCE_LENGTH) return;
+        if (frameSkipRef.current < 2) return;
         frameSkipRef.current = 0;
 
         tf.tidy(() => {
@@ -178,6 +192,15 @@ export function useGestureClassifier(isActive: boolean = true) {
 
             const predicted = actions[maxIdx] ?? null;
             const idleLabel = actions.includes("ปกติ") ? "ปกติ" : null;
+
+            // Do not let a temporarily disabled label enter the vote window or
+            // remain visible from a previous prediction.
+            if (predicted && SUPPRESSED_GESTURES.has(predicted)) {
+                voteWindowRef.current = [];
+                setCurrentGesture(null);
+                setConfidence(0);
+                return;
+            }
 
             // 5. Sliding-window majority vote (filters out mid-sign transition noise)
             if (predicted) {
@@ -230,6 +253,7 @@ export function useGestureClassifier(isActive: boolean = true) {
     // starts from a completely clean slate (prevents label bleeding).
     const resetBuffer = useCallback(() => {
         bufferRef.current = [];
+        windowTimesRef.current = [];
         frameSkipRef.current = 0;
         voteWindowRef.current = [];
         lastEmittedRef.current = null;

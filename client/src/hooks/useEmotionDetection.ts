@@ -1,5 +1,12 @@
 import { useCallback, useRef, useState } from "react";
-import * as faceapi from "@vladmandic/face-api";
+
+type FaceApi = typeof import("@vladmandic/face-api");
+let faceApiPromise: Promise<FaceApi> | null = null;
+
+function getFaceApi(): Promise<FaceApi> {
+    faceApiPromise ??= import("@vladmandic/face-api");
+    return faceApiPromise;
+}
 
 export type EmotionType = "neutral" | "happy" | "sad" | "angry" | "fearful" | "disgusted" | "surprised";
 
@@ -14,6 +21,7 @@ let modelsLoaded = false;
 
 async function ensureModelsLoaded() {
     if (modelsLoaded) return;
+    const faceapi = await getFaceApi();
     const MODEL_URL = "/models";
     await Promise.all([
         faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
@@ -28,6 +36,7 @@ export function useEmotionDetection() {
     const [faceProfile, setFaceProfile] = useState<FaceProfile | null>(null);
     const [isDetecting, setIsDetecting] = useState(false);
     const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+    const startGenerationRef = useRef(0);
 
     // Single-shot: detect once from a video element
     const detectOnce = useCallback(async (video: HTMLVideoElement): Promise<FaceProfile | null> => {
@@ -38,6 +47,7 @@ export function useEmotionDetection() {
             setIsLoadingModels(true);
             await ensureModelsLoaded();
             setIsLoadingModels(false);
+            const faceapi = await getFaceApi();
 
             const result = await faceapi
                 .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.4 }))
@@ -77,11 +87,13 @@ export function useEmotionDetection() {
     // Continuous: detect every N ms (for real-time emotion updates)
     const startContinuous = useCallback((video: HTMLVideoElement, intervalMs = 2500) => {
         if (intervalRef.current) return;
+        const generation = ++startGenerationRef.current;
 
         const run = async () => {
             if (!video || video.readyState < 2) return;
             try {
                 await ensureModelsLoaded();
+                const faceapi = await getFaceApi();
                 const result = await faceapi
                     .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.4 }))
                     .withFaceExpressions()
@@ -106,11 +118,14 @@ export function useEmotionDetection() {
         };
 
         ensureModelsLoaded().then(() => {
-            intervalRef.current = setInterval(run, intervalMs);
-        });
+            if (generation === startGenerationRef.current && !intervalRef.current) {
+                intervalRef.current = setInterval(run, intervalMs);
+            }
+        }).catch(err => console.error("Face models failed to load:", err));
     }, []);
 
     const stopContinuous = useCallback(() => {
+        startGenerationRef.current++;
         if (intervalRef.current) {
             clearInterval(intervalRef.current);
             intervalRef.current = null;

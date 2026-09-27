@@ -7,7 +7,9 @@ import { spawn } from "child_process";
 import path from "path";
 import { fileURLToPath } from "url";
 import fs from "fs";
+import { randomUUID, timingSafeEqual } from "crypto";
 import { tts } from "edge-tts";
+import { registerTrainingContributionRoutes } from "./trainingContributions.js";
 
 // Setup multer for memory storage
 const upload = multer({
@@ -19,6 +21,8 @@ export async function registerRoutes(
   httpServer: Server,
   app: Express,
 ): Promise<Server> {
+
+  registerTrainingContributionRoutes(app);
 
   app.post("/api/translate", upload.single("video"), async (req, res) => {
     try {
@@ -266,41 +270,65 @@ export async function registerRoutes(
   // TRAINING: Receive landmarks data and trigger Python training
   app.post("/api/training/train", async (req, res) => {
     try {
-      const { samples, classes } = req.body;
+      // Training is a privileged local operation. A contributor can submit
+      // samples, but cannot replace the model currently served to everyone.
+      const adminToken = process.env.SIGNTALK_TRAINING_ADMIN_TOKEN;
+      if (!adminToken || process.env.VERCEL) {
+        return res.status(503).json({ success: false, error: "Server-side training is not configured here" });
+      }
+      const suppliedToken = req.get("x-training-admin-token") || "";
+      const expected = Buffer.from(adminToken);
+      const supplied = Buffer.from(suppliedToken);
+      if (expected.length !== supplied.length || !timingSafeEqual(expected, supplied)) {
+        return res.status(403).json({ success: false, error: "Admin access required" });
+      }
+
+      const { samples } = req.body;
 
       if (!samples || !Array.isArray(samples) || samples.length === 0) {
         return res.status(400).json({ success: false, error: "No training samples provided" });
+      }
+      if (samples.length > 10000 || samples.some((sample: any) =>
+        typeof sample?.className !== "string" ||
+        sample.className.length < 1 || sample.className.length > 80 ||
+        !Array.isArray(sample.landmarks) || sample.landmarks.length !== 30 ||
+        sample.landmarks.some((frame: unknown) =>
+          !Array.isArray(frame) || frame.length !== 126 ||
+          frame.some((value: unknown) => typeof value !== "number" || !Number.isFinite(value))
+        )
+      )) {
+        return res.status(400).json({ success: false, error: "Invalid landmark sample; expected 30 frames × 126 finite numbers" });
+      }
+
+      const classNames = Array.from(new Set(samples.map((sample: any) => sample.className as string)));
+      if (classNames.length < 2 || classNames.some(className =>
+        samples.filter((sample: any) => sample.className === className).length < 10
+      )) {
+        return res.status(400).json({ success: false, error: "Need at least two classes with 10 recordings each" });
       }
 
       const __filename = fileURLToPath(import.meta.url);
       const __dirname = path.dirname(__filename);
       const trainingDir = path.join(__dirname, "..", "training");
-      const dataDir = path.join(trainingDir, "data");
-
-      // Write samples to disk as JSON (same format as collect_data.py produces)
-      if (!fs.existsSync(dataDir)) {
-        fs.mkdirSync(dataDir, { recursive: true });
-      }
-
-      // Group samples by class
-      const classMap: Record<string, any[]> = {};
-      for (const sample of samples) {
-        if (!classMap[sample.className]) {
-          classMap[sample.className] = [];
-        }
-        classMap[sample.className].push(sample.landmarks);
-      }
-
-      // Write each class to a separate .npy-like JSON file
-      const classNames = classes || Object.keys(classMap);
-      for (const className of classNames) {
-        const classSamples = classMap[className] || [];
-        const classFile = path.join(dataDir, `${className}.json`);
-        fs.writeFileSync(classFile, JSON.stringify(classSamples));
-      }
-
-      // Save class list
-      fs.writeFileSync(path.join(dataDir, "classes.json"), JSON.stringify(classNames));
+      const runId = randomUUID();
+      const runDir = path.join(trainingDir, "runs", runId);
+      const dataDir = path.join(runDir, "data");
+      const modelsDir = path.join(runDir, "models");
+      const webModelDir = path.join(runDir, "web-model");
+      fs.mkdirSync(dataDir, { recursive: true });
+      fs.writeFileSync(path.join(dataDir, "dataset.json"), JSON.stringify({
+        format: "signtalk-landmarks-v1",
+        sequenceLength: 30,
+        features: 126,
+        classes: classNames,
+        samples,
+      }));
+      const trainingEnv = {
+        ...process.env,
+        SIGNTALK_DATA_PATH: dataDir,
+        SIGNTALK_MODELS_DIR: modelsDir,
+        SIGNTALK_WEB_MODEL_DIR: webModelDir,
+      };
 
       // Run Python training script
       const logs: string[] = [];
@@ -324,7 +352,7 @@ export async function registerRoutes(
         await new Promise<void>((resolve, reject) => {
           const proc = spawn(pythonCmd, [trainScript], {
             cwd: trainingDir,
-            env: { ...process.env }
+            env: trainingEnv
           });
 
           proc.stdout.on("data", (data: Buffer) => {
@@ -358,7 +386,7 @@ export async function registerRoutes(
           await new Promise<void>((resolve, reject) => {
             const proc2 = spawn(pythonCmd, [convertScript], {
               cwd: trainingDir,
-              env: { ...process.env }
+              env: trainingEnv
             });
 
             proc2.stdout.on("data", (data: Buffer) => {
@@ -382,12 +410,12 @@ export async function registerRoutes(
 
             proc2.on("error", reject);
           });
-          logs.push(`✅ Model converted and saved to client/public/models/gesture_lstm/`);
+          logs.push(`✅ Candidate model converted in training/runs/${runId}/web-model/`);
         } catch (convErr: any) {
           logs.push(`⚠️ Conversion step failed: ${convErr.message}`);
         }
 
-        res.json({ success: true, logs });
+        res.json({ success: true, runId, logs });
       } catch (trainErr: any) {
         logs.push(`❌ Training failed: ${trainErr.message}`);
         res.json({ success: false, error: trainErr.message, logs });
@@ -397,48 +425,10 @@ export async function registerRoutes(
     }
   });
 
-  // AUTOSAVE: Save progress directly to backend disk to bypass localStorage 5MB limit
-  app.post("/api/training/save-autosave", async (req, res) => {
-    try {
-      const { samples } = req.body;
-      if (!samples || !Array.isArray(samples)) {
-        return res.status(400).json({ success: false, error: "Invalid samples data" });
-      }
-
-      const __filename = fileURLToPath(import.meta.url);
-      const __dirname = path.dirname(__filename);
-      const dataDir = path.join(__dirname, "..", "training", "data");
-
-      if (!fs.existsSync(dataDir)) {
-        fs.mkdirSync(dataDir, { recursive: true });
-      }
-
-      const autosavePath = path.join(dataDir, "autosave.json");
-      fs.writeFileSync(autosavePath, JSON.stringify(samples, null, 2));
-      res.json({ success: true, count: samples.length });
-    } catch (e: any) {
-      console.error("Autosave write error:", e);
-      res.status(500).json({ success: false, error: e.message });
-    }
-  });
-
-  // AUTOLOAD: Load progress from backend disk
-  app.get("/api/training/load-autosave", async (req, res) => {
-    try {
-      const __filename = fileURLToPath(import.meta.url);
-      const __dirname = path.dirname(__filename);
-      const autosavePath = path.join(__dirname, "..", "training", "data", "autosave.json");
-
-      if (fs.existsSync(autosavePath)) {
-        const raw = fs.readFileSync(autosavePath, "utf-8");
-        const samples = JSON.parse(raw);
-        return res.json({ success: true, samples });
-      }
-      res.json({ success: true, samples: [] });
-    } catch (e: any) {
-      console.error("Autosave read error:", e);
-      res.json({ success: true, samples: [] });
-    }
+  // The old shared autosave file let contributors overwrite each other's work.
+  // Keep the file on disk for manual recovery, but do not expose it over HTTP.
+  app.all(["/api/training/save-autosave", "/api/training/load-autosave"], (_req, res) => {
+    res.status(410).json({ success: false, error: "Shared autosave retired; export local data until contributor storage is configured" });
   });
 
   // Health check

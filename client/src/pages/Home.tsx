@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, Suspense } from "react";
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from "react";
 import { motion, AnimatePresence, useScroll, useTransform } from "framer-motion";
 import { Link } from "wouter";
 import {
@@ -11,114 +11,12 @@ import {
   ShieldCheck,
   Zap,
 } from "lucide-react";
-import { Canvas } from "@react-three/fiber";
-import { OrbitControls, Environment, ContactShadows } from "@react-three/drei";
-import { FbxHandModel } from "@/components/fbx-hand-model";
-import { SKIN_TONES } from "@/lib/hand-poses";
 import { PixelSignyMascot } from "@/components/PixelArt";
 
 // ── Ease tokens ─────────────────────────────────────────────────────────────
 const EXPO = [0.16, 1, 0.3, 1] as const;
 
-// ── 3D Canvas ────────────────────────────────────────────────────────────────
-function ThreeHandPreviewer() {
-  return (
-    <div className="relative w-full h-full select-none">
-      <Suspense
-        fallback={
-          <div className="absolute inset-0 flex items-center justify-center">
-            <div className="w-8 h-8 rounded-full border-[3px] border-slate-200 border-t-slate-600 animate-spin" />
-          </div>
-        }
-      >
-        <Canvas
-          shadows
-          camera={{ position: [0, 0.5, 8], fov: 36 }}
-          dpr={[1, 1.5]}
-          style={{ background: "transparent" }}
-        >
-          <ambientLight intensity={1.2} />
-          <directionalLight position={[5, 8, 5]} intensity={1.6} castShadow />
-          <directionalLight position={[-4, 2, -2]} intensity={0.4} />
-          <FbxHandModel
-            color={SKIN_TONES[0].color}
-            scale={0.022}
-            speed={1.1}
-            position={[0, -2.3, 0]}
-          />
-          <ContactShadows
-            position={[0, -2.3, 0]}
-            opacity={0.25}
-            scale={10}
-            blur={2.8}
-            far={4}
-          />
-          <Environment preset="studio" />
-          <OrbitControls
-            enablePan={false}
-            enableZoom={false}
-            enableRotate={false}
-            autoRotate={false}
-            target={[0, -0.4, 0]}
-          />
-        </Canvas>
-      </Suspense>
-    </div>
-  );
-}
-
-// ── Intro Splash ─────────────────────────────────────────────────────────────
-function IntroLoader({ onComplete }: { onComplete: () => void }) {
-  useEffect(() => {
-    const t = setTimeout(onComplete, 2400);
-    return () => clearTimeout(t);
-  }, [onComplete]);
-
-  return (
-    <motion.div
-      className="fixed inset-0 z-50 flex flex-col items-center justify-center"
-      style={{ background: "oklch(98% 0.005 40)" }}
-      exit={{
-        opacity: 0,
-        scale: 1.04,
-        filter: "blur(16px)",
-        transition: { duration: 0.8, ease: EXPO },
-      }}
-    >
-      <div className="flex flex-col items-center gap-5">
-        <motion.div
-          initial={{ scale: 0.5, opacity: 0, rotateY: -180 }}
-          animate={{ scale: 1, opacity: 1, rotateY: 0 }}
-          transition={{ duration: 1.6, ease: EXPO }}
-          className="w-20 h-20 flex items-center justify-center rounded-[20px] bg-white border border-slate-100 shadow-[0_20px_60px_-12px_rgba(0,0,0,0.08)]"
-        >
-          <img src="/Logo.png" alt="SignTalk" className="w-14 h-14 object-contain" />
-        </motion.div>
-        <motion.p
-          initial={{ opacity: 0, letterSpacing: "0.5em" }}
-          animate={{ opacity: 1, letterSpacing: "0.26em" }}
-          transition={{ delay: 0.5, duration: 1.2, ease: "easeOut" }}
-          className="text-2xl font-black uppercase"
-          style={{ color: "oklch(20% 0.01 222)" }}
-        >
-          Handstalk
-        </motion.p>
-        <div className="relative w-24 h-[1px] bg-slate-100 rounded-full overflow-hidden">
-          <motion.div
-            initial={{ left: "-100%" }}
-            animate={{ left: "110%" }}
-            transition={{ duration: 2, ease: "easeInOut" }}
-            className="absolute inset-y-0 w-16"
-            style={{
-              background:
-                "linear-gradient(to right, transparent, oklch(20% 0.01 222), transparent)",
-            }}
-          />
-        </div>
-      </div>
-    </motion.div>
-  );
-}
+const ThreeHandPreviewer = lazy(() => import("@/components/ThreeHandPreviewer"));
 
 // ── Copy Writing Tickers ─────────────────────────────────────────────────────
 const QUOTES = [
@@ -184,17 +82,6 @@ const STEPS = [
 // ── Main Export ───────────────────────────────────────────────────────────────
 export default function Home() {
   const [qi, setQi] = useState(0);
-  const [showIntro, setShowIntro] = useState(() => {
-    if (typeof window !== "undefined")
-      return !sessionStorage.getItem("signtalk_intro_seen");
-    return true;
-  });
-
-  const handleIntroComplete = useCallback(() => {
-    sessionStorage.setItem("signtalk_intro_seen", "true");
-    setShowIntro(false);
-  }, []);
-
   const nextQuote = useCallback(() => setQi((p) => (p + 1) % QUOTES.length), []);
 
   // Auto-advance quotes
@@ -213,10 +100,6 @@ export default function Home() {
 
   return (
     <>
-      <AnimatePresence>
-        {showIntro && <IntroLoader onComplete={handleIntroComplete} />}
-      </AnimatePresence>
-
       <div
         className="min-h-screen relative overflow-x-hidden"
         style={{ background: "oklch(98.5% 0.004 50)" }}
@@ -455,7 +338,9 @@ export default function Home() {
                 }}
               />
 
-              <ThreeHandPreviewer />
+              <Suspense fallback={<div role="status" className="flex h-full min-h-[320px] items-center justify-center text-sm text-slate-500">กำลังแสดงตัวอย่าง 3D...</div>}>
+                <ThreeHandPreviewer />
+              </Suspense>
             </motion.div>
           </section>
 
