@@ -18,12 +18,13 @@ import numpy as np
 import os
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from tensorflow.keras.utils import to_categorical
 from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout
-from tensorflow.keras.callbacks import EarlyStopping, ModelCheckpoint
-from config import DATA_PATH, MODELS_DIR, SEQUENCE_LENGTH, NO_FEATURES
+from tensorflow.keras.callbacks import Callback, EarlyStopping, ModelCheckpoint
+from config import DATA_PATH, MODELS_DIR, WEB_MODEL_DIR, SEQUENCE_LENGTH, NO_FEATURES
 from data_pipeline import prepare_datasets, require_single_capture_protocol
 
 
@@ -51,7 +52,7 @@ def load_data():
         sys.exit(1)
 
     label_map = {label: num for num, label in enumerate(ACTIONS)}
-    sequences, labels, contributors, protocols = [], [], [], []
+    sequences, labels, contributors, sessions, protocols = [], [], [], [], []
 
     print("Loading datasets from JSON...")
     for action in ACTIONS:
@@ -70,6 +71,7 @@ def load_data():
         for sample in samples:
             landmarks = sample.get("landmarks", []) if isinstance(sample, dict) else sample
             contributor = sample.get("contributorId") if isinstance(sample, dict) else None
+            session = sample.get("sessionId") if isinstance(sample, dict) else None
             protocol = sample.get("captureProtocol") if isinstance(sample, dict) else None
             arr = np.array(landmarks, dtype=np.float32)
             # Ensure shape is (SEQUENCE_LENGTH, NO_FEATURES)
@@ -89,6 +91,7 @@ def load_data():
             sequences.append(arr)
             labels.append(label_map[action])
             contributors.append(contributor)
+            sessions.append(session)
             protocols.append(protocol)
 
     capture_protocol = require_single_capture_protocol(protocols)
@@ -96,7 +99,30 @@ def load_data():
     if any(contributors) and not all(contributors):
         raise ValueError("Dataset mixes recordings with and without contributor IDs")
     groups = np.array(contributors) if all(contributors) else None
-    return np.array(sequences), np.array(labels), ACTIONS, groups, capture_protocol
+    return np.array(sequences), np.array(labels), ACTIONS, groups, capture_protocol, contributors, sessions
+
+
+def _write_training_progress(progress):
+    """Atomically publish lightweight status for the local Training page."""
+    WEB_MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    target = WEB_MODEL_DIR / "training_progress.json"
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(progress, ensure_ascii=False), encoding="utf-8")
+    os.replace(temporary, target)
+
+
+class TrainingProgressCallback(Callback):
+    def __init__(self, progress):
+        super().__init__()
+        self.progress = progress
+
+    def on_epoch_end(self, epoch, logs=None):
+        values = logs or {}
+        self.progress.update({
+            "epoch": epoch + 1,
+            "metrics": {key: float(value) for key, value in values.items()},
+        })
+        _write_training_progress(self.progress)
 
 
 def build_model(num_classes):
@@ -115,7 +141,7 @@ def build_model(num_classes):
 
 def train():
     try:
-        X, y, ACTIONS, groups, capture_protocol = load_data()
+        X, y, ACTIONS, groups, capture_protocol, contributor_ids, session_ids = load_data()
     except ValueError as error:
         print(f"Invalid dataset: {error}")
         return 1
@@ -127,8 +153,17 @@ def train():
     print(f"Classes: {ACTIONS}")
     print(f"Class distribution: {dict(zip(ACTIONS, [sum(y == i) for i in range(len(ACTIONS))]))}")
 
+    requested_split = os.environ.get("SIGNTALK_EVALUATION_SPLIT", "contributors").lower()
+    if requested_split not in {"contributors", "recordings"}:
+        print("SIGNTALK_EVALUATION_SPLIT must be 'contributors' or 'recordings'.")
+        return 1
+    if requested_split == "contributors" and groups is None:
+        print("Contributor-held-out evaluation needs contributor IDs; set SIGNTALK_EVALUATION_SPLIT=recordings only when clip-level evaluation is intended.")
+        return 1
+    evaluation_groups = groups if requested_split == "contributors" else None
+
     try:
-        datasets = prepare_datasets(X, y, groups=groups)
+        datasets = prepare_datasets(X, y, groups=evaluation_groups)
     except ValueError as error:
         print(f"Cannot create independent training, validation and test sets: {error}")
         return 1
@@ -142,7 +177,10 @@ def train():
     print(f"Train set (augmented originals): {X_train.shape}")
     print(f"Validation set (untouched originals): {X_val.shape}")
     print(f"Independent test set (untouched originals): {X_test.shape}")
-    print("Evaluation split:", "held-out contributors" if groups is not None else "held-out recordings only (no contributor IDs)")
+    evaluation_split = "contributor-held-out" if evaluation_groups is not None else "recording-held-out"
+    contributor_count = len({value for value in contributor_ids if value})
+    session_count = len({value for value in session_ids if value})
+    print("Evaluation split:", evaluation_split)
 
     # Build Keras LSTM model
     model = build_model(len(ACTIONS))
@@ -172,23 +210,62 @@ def train():
     else:
         default_epochs = 100
     epochs = int(os.environ.get("SIGNTALK_EPOCHS", default_epochs))
-    history = model.fit(
-        X_train,
-        y_train,
-        epochs=epochs,
-        batch_size=min(32, len(X_train)),
-        validation_data=(X_val, y_val),
-        callbacks=[early_stop, checkpoint],
-        verbose=1
-    )
+    classes = []
+    for class_index, class_name in enumerate(ACTIONS):
+        train_count = int(np.sum(y[datasets.train_source_ids] == class_index))
+        validation_count = int(np.sum(y[datasets.val_source_ids] == class_index))
+        test_count = int(np.sum(y[datasets.test_source_ids] == class_index))
+        classes.append({
+            "name": str(class_name),
+            "totalSamples": train_count + validation_count + test_count,
+            "trainSamples": train_count,
+            "validationSamples": validation_count,
+            "testSamples": test_count,
+            "augmentedTrainingSamples": int(np.sum(datasets.train_y == class_index)),
+        })
+    progress = {
+        "status": "running",
+        "startedAt": datetime.now(timezone.utc).isoformat(),
+        "completedAt": None,
+        "epoch": 0,
+        "epochs": epochs,
+        "metrics": {},
+        "evaluationSplit": evaluation_split,
+        "contributorCount": contributor_count,
+        "sessionCount": session_count,
+        "totalSamples": int(len(y)),
+        "classes": classes,
+    }
+    _write_training_progress(progress)
+    try:
+        model.fit(
+            X_train,
+            y_train,
+            epochs=epochs,
+            batch_size=min(32, len(X_train)),
+            validation_data=(X_val, y_val),
+            callbacks=[early_stop, checkpoint, TrainingProgressCallback(progress)],
+            verbose=1
+        )
+    except Exception as error:
+        progress.update({"status": "failed", "error": str(error)[:240]})
+        _write_training_progress(progress)
+        raise
 
     # Evaluation
     loss, accuracy = model.evaluate(X_test, y_test, verbose=0)
+    progress.update({
+        "status": "completed",
+        "completedAt": datetime.now(timezone.utc).isoformat(),
+        "testLoss": float(loss),
+        "testAccuracy": float(accuracy),
+    })
     with open(MODELS_DIR / "labels.json", "w", encoding="utf-8") as f:
         json.dump([str(action) for action in ACTIONS], f, ensure_ascii=False, indent=2)
     with open(MODELS_DIR / "capture_metadata.json", "w", encoding="utf-8") as f:
         json.dump({"captureProtocol": capture_protocol, "sequenceLength": SEQUENCE_LENGTH,
                    "features": NO_FEATURES}, f, ensure_ascii=False, indent=2)
+    _write_training_progress(progress)
     print(f"Final Test Loss: {loss:.4f}")
     print(f"Final Test Accuracy: {accuracy * 100:.2f}%")
     print(f"Model saved to {MODELS_DIR / 'gesture_lstm.keras'}")

@@ -48,6 +48,10 @@ python train_model.py
 - It trains a lightweight LSTM model using Keras.
 - The best model will be saved as `training/models/gesture_lstm.keras`.
 - The class order will be saved as `training/models/labels.json`.
+- Per-class original clip counts, evaluation split and epoch progress are
+  published to `client/public/models/gesture_lstm/training_progress.json` for
+  the Training page. The page counts original clips; augmentation does not
+  inflate the displayed "ฝึก" number.
 
 If your samples were created by the web UI, click `ส่งออก dataset` on `/training`, then put the downloaded file at `training/data/dataset.json`. The page collects and can submit recordings to a configured central database, but it does not train or publish a model in the browser.
 
@@ -62,7 +66,12 @@ Local drafts now use browser IndexedDB so full source clips do not exhaust the
 small `localStorage` quota; existing localStorage drafts are migrated on first
 load. Contributors should still export JSON backups before clearing site data.
 
-The trainer refuses to mix capture protocols. A newly trained model carries
+The trainer refuses to mix capture protocols. By default, a dataset with
+contributor IDs is evaluated with contributor-held-out splits. If a pilot only
+contains one contributor, choose the weaker recording-held-out measure
+explicitly with `SIGNTALK_EVALUATION_SPLIT=recordings`; the Training page reports
+that limitation and the number of original clips in each split. The split still
+happens before augmentation. A newly trained model carries
 `capture_metadata.json`: the live classifier resamples the ongoing sign for a
 `segmented-30-v3` model, while existing models without metadata keep their
 legacy fixed-window input. A new capture pipeline alone does **not** improve

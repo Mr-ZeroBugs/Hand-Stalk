@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Link } from "wouter";
 import {
   Loader2, Camera, CheckCircle2, Circle, Square,
-  Download, Upload, ArrowLeft, Trash2
+  Download, Upload, ArrowLeft, Trash2, Brain
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useCamera } from "@/hooks/useCamera";
@@ -47,6 +47,32 @@ interface SampleData {
 }
 
 type ProgressMap = Record<string, number>;
+
+interface TrainedClassProgress {
+  name: string;
+  totalSamples: number;
+  trainSamples: number;
+  validationSamples: number;
+  testSamples: number;
+  augmentedTrainingSamples: number;
+}
+
+interface ModelTrainingProgress {
+  status: "running" | "completed" | "failed";
+  startedAt: string;
+  completedAt: string | null;
+  epoch: number;
+  epochs: number;
+  metrics: Record<string, number>;
+  evaluationSplit: "contributor-held-out" | "recording-held-out";
+  contributorCount: number;
+  sessionCount: number;
+  totalSamples: number;
+  classes: TrainedClassProgress[];
+  testLoss?: number;
+  testAccuracy?: number;
+  error?: string;
+}
 
 const CONTRIBUTOR_STORAGE_KEY = "signtalk-training-contributor-id";
 
@@ -139,6 +165,29 @@ export default function Training() {
   const [isLoadingSamples, setIsLoadingSamples] = useState(true);
   const [isStorageReady, setIsStorageReady] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
+  const [trainingReport, setTrainingReport] = useState<ModelTrainingProgress | null>(null);
+
+  // The local trainer atomically refreshes this file after each completed epoch.
+  useEffect(() => {
+    let mounted = true;
+    const readProgress = async () => {
+      try {
+        const response = await fetch(`/models/gesture_lstm/training_progress.json?ts=${Date.now()}`, { cache: "no-store" });
+        if (response.ok) {
+          const report = await response.json() as ModelTrainingProgress;
+          if (mounted) setTrainingReport(report);
+        }
+      } catch {
+        // Training progress is optional; keep the collection page usable offline.
+      }
+    };
+    void readProgress();
+    const timer = window.setInterval(readProgress, 2000);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   // IndexedDB holds full source clips; migrate legacy localStorage drafts once.
   useEffect(() => {
@@ -450,6 +499,48 @@ export default function Training() {
             </div>
           </div>
         </div>
+
+        <section className="mb-5 rounded-2xl bg-white p-4 shadow-sm sm:p-5" aria-labelledby="model-progress-heading">
+          <div className="flex items-start gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
+              {trainingReport?.status === "running" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Brain className="h-5 w-5" />}
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <h2 id="model-progress-heading" className="text-base font-bold text-slate-900">ความคืบหน้าการฝึกโมเดล</h2>
+                {trainingReport?.status === "running" && <span className="text-sm font-semibold text-sky-700">กำลังฝึก · epoch {trainingReport.epoch}/{trainingReport.epochs}</span>}
+                {trainingReport?.status === "completed" && <span className="text-xs text-slate-500">ฝึกครบ {trainingReport.epoch}/{trainingReport.epochs} epoch · {new Date(trainingReport.completedAt || trainingReport.startedAt).toLocaleString("th-TH")}</span>}
+                {trainingReport?.status === "failed" && <span className="text-sm font-semibold text-red-700">ฝึกไม่สำเร็จ</span>}
+              </div>
+              {!trainingReport && <p className="mt-1 text-sm text-slate-600">ยังไม่มีรายงานการฝึกโมเดล ชุดข้อมูลที่เก็บในหน้านี้จะยังไม่ถูกนำไปฝึกจนกว่าจะส่งออกและรันตัวเทรน</p>}
+              {trainingReport && (
+                <>
+                  <p className="mt-1 text-sm text-slate-600">
+                    {trainingReport.status === "running" ? "กำลังอัปเดตผลทุก 2 วินาที" : trainingReport.status === "completed" ? `โมเดลล่าสุดใช้คลิปต้นฉบับ ${trainingReport.totalSamples} คลิป จาก ${trainingReport.classes.length} คำ` : "การฝึกครั้งล่าสุดไม่สำเร็จ ดูรายละเอียดด้านล่าง"}
+                    {trainingReport.status === "completed" && Number.isFinite(trainingReport.testAccuracy) ? ` · ผลทดสอบ ${((trainingReport.testAccuracy || 0) * 100).toFixed(1)}%` : ""}
+                  </p>
+                  {trainingReport.status === "running" && (
+                    <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100" role="progressbar" aria-valuemin={0} aria-valuemax={trainingReport.epochs} aria-valuenow={trainingReport.epoch} aria-label="ความคืบหน้าการฝึกโมเดล">
+                      <div className="h-full rounded-full bg-sky-600 transition-[width] duration-300" style={{ width: `${Math.min(100, trainingReport.epoch / Math.max(1, trainingReport.epochs) * 100)}%` }} />
+                    </div>
+                  )}
+                  <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                    {trainingReport.classes.map(item => (
+                      <div key={item.name} className="rounded-xl bg-slate-50 px-3 py-2.5 text-sm">
+                        <p className="font-bold text-slate-900">{item.name}</p>
+                        <p className="mt-1 text-xs leading-relaxed text-slate-600">ฝึก {item.trainSamples} คลิป · ตรวจ {item.validationSamples} · ทดสอบ {item.testSamples}</p>
+                      </div>
+                    ))}
+                  </div>
+                  {trainingReport.evaluationSplit === "recording-held-out" && (
+                    <p className="mt-3 text-xs leading-relaxed text-amber-800">ผลตรวจแบ่งจากคลิปของผู้เก็บข้อมูล {trainingReport.contributorCount} คน ใน {trainingReport.sessionCount} รอบเก็บ จึงยังไม่ยืนยันผลกับผู้ใช้หรือรอบเก็บใหม่</p>
+                  )}
+                  {trainingReport.status === "failed" && trainingReport.error && <p className="mt-2 text-sm text-red-700">{trainingReport.error}</p>}
+                </>
+              )}
+            </div>
+          </div>
+        </section>
 
         <div className="grid lg:grid-cols-[1fr_380px] gap-5">
           {/* Camera Panel */}
