@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { Link } from "wouter";
 import {
   Loader2, Camera, CheckCircle2, Circle, Square,
-  Download, Upload, ArrowLeft, Trash2, Brain
+  Download, Upload, ArrowLeft, Trash2, Brain, ChevronDown
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useCamera } from "@/hooks/useCamera";
@@ -64,7 +64,7 @@ interface ModelTrainingProgress {
   epoch: number;
   epochs: number;
   metrics: Record<string, number>;
-  evaluationSplit: "contributor-held-out" | "recording-held-out";
+  evaluationSplit: "contributor-held-out" | "recording-held-out" | "all-data-no-evaluation";
   contributorCount: number;
   sessionCount: number;
   totalSamples: number;
@@ -166,6 +166,7 @@ export default function Training() {
   const [isStorageReady, setIsStorageReady] = useState(false);
   const [statusMsg, setStatusMsg] = useState("");
   const [trainingReport, setTrainingReport] = useState<ModelTrainingProgress | null>(null);
+  const [isTrainingReportExpanded, setIsTrainingReportExpanded] = useState(false);
 
   // The local trainer atomically refreshes this file after each completed epoch.
   useEffect(() => {
@@ -489,56 +490,95 @@ export default function Training() {
           <span className="flex items-center gap-2"><span className={cn("h-2 w-2 rounded-full", !stream || isLoadingModel || handDetectionError ? "bg-slate-400" : "bg-emerald-500")} />{!stream ? "ยังไม่เปิดกล้อง" : isLoadingModel ? "กำลังเตรียมระบบตรวจมือ" : handDetectionError ? "ระบบตรวจมือมีปัญหา" : "กล้องพร้อม"}</span>
         </div>
 
-        <div className="mb-5 rounded-2xl bg-sky-50 px-4 py-4 text-sm text-sky-950 sm:px-5">
-          <div className="flex items-start gap-3">
-            <Camera className="mt-0.5 h-5 w-5 shrink-0 text-sky-600" />
-            <div>
-              <p className="font-bold">วิธีเก็บหนึ่งตัวอย่าง</p>
-              <p className="mt-1 leading-relaxed text-sky-900">เตรียมมือก่อนกดเริ่มอัด → ทำท่าตั้งแต่การเคลื่อนไหวแรกที่มีความหมาย → กดจบท่า → ดูภาพพิกัดมือย้อนหลังและกดเก็บ</p>
-              <p className="mt-2 text-xs leading-relaxed text-sky-800">ระบบเก็บพิกัดมือ ไม่เก็บวิดีโอ ข้อมูลอยู่ในเบราว์เซอร์นี้จนกว่าจะส่งออกไฟล์ JSON กรุณาส่งออกไว้สำรองเป็นระยะ</p>
-            </div>
-          </div>
-        </div>
+        <section className="group mb-5 rounded-2xl bg-white shadow-sm" aria-labelledby="model-progress-heading">
+          <button
+            type="button"
+            aria-expanded={isTrainingReportExpanded}
+            aria-controls="model-training-report"
+            onClick={() => setIsTrainingReportExpanded(expanded => !expanded)}
+            className="flex min-h-16 w-full items-center gap-3 rounded-2xl px-4 py-3 text-left transition-colors hover:bg-slate-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-sky-600 sm:px-5"
+          >
+            <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
+              {trainingReport?.status === "running" ? <Loader2 className="h-4 w-4 animate-spin" /> : <Brain className="h-4 w-4" />}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span id="model-progress-heading" className="block text-sm font-bold text-slate-900">ความคืบหน้าโมเดล</span>
+              <span className={cn("mt-0.5 block text-xs", trainingReport?.status === "failed" ? "text-red-700" : trainingReport?.status === "running" ? "text-sky-700" : "text-slate-500")}>
+                {!trainingReport ? "ยังไม่มีรายงานการฝึก" : trainingReport.status === "running" ? `กำลังฝึก · epoch ${trainingReport.epoch}/${trainingReport.epochs}` : trainingReport.status === "completed" ? trainingReport.evaluationSplit === "all-data-no-evaluation" ? `ฝึกครบ ${trainingReport.epoch}/${trainingReport.epochs} epochs · ใช้ ${trainingReport.totalSamples} คลิปทั้งหมด` : `ฝึกเสร็จแล้ว · ${trainingReport.epoch}/${trainingReport.epochs} epochs` : "การฝึกครั้งล่าสุดไม่สำเร็จ"}
+              </span>
+            </span>
+            <span className="text-xs font-semibold text-slate-500">{isTrainingReportExpanded ? "ซ่อนรายละเอียด" : "ดูรายละเอียด"}</span>
+            <ChevronDown className={cn("h-4 w-4 shrink-0 text-slate-500 transition-transform duration-200", isTrainingReportExpanded && "rotate-180")} aria-hidden="true" />
+          </button>
 
-        <section className="mb-5 rounded-2xl bg-white p-4 shadow-sm sm:p-5" aria-labelledby="model-progress-heading">
-          <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-700">
-              {trainingReport?.status === "running" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Brain className="h-5 w-5" />}
-            </div>
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-baseline justify-between gap-2">
-                <h2 id="model-progress-heading" className="text-base font-bold text-slate-900">ความคืบหน้าการฝึกโมเดล</h2>
-                {trainingReport?.status === "running" && <span className="text-sm font-semibold text-sky-700">กำลังฝึก · epoch {trainingReport.epoch}/{trainingReport.epochs}</span>}
-                {trainingReport?.status === "completed" && <span className="text-xs text-slate-500">ฝึกครบ {trainingReport.epoch}/{trainingReport.epochs} epoch · {new Date(trainingReport.completedAt || trainingReport.startedAt).toLocaleString("th-TH")}</span>}
-                {trainingReport?.status === "failed" && <span className="text-sm font-semibold text-red-700">ฝึกไม่สำเร็จ</span>}
-              </div>
-              {!trainingReport && <p className="mt-1 text-sm text-slate-600">ยังไม่มีรายงานการฝึกโมเดล ชุดข้อมูลที่เก็บในหน้านี้จะยังไม่ถูกนำไปฝึกจนกว่าจะส่งออกและรันตัวเทรน</p>}
-              {trainingReport && (
-                <>
-                  <p className="mt-1 text-sm text-slate-600">
-                    {trainingReport.status === "running" ? "กำลังอัปเดตผลทุก 2 วินาที" : trainingReport.status === "completed" ? `โมเดลล่าสุดใช้คลิปต้นฉบับ ${trainingReport.totalSamples} คลิป จาก ${trainingReport.classes.length} คำ` : "การฝึกครั้งล่าสุดไม่สำเร็จ ดูรายละเอียดด้านล่าง"}
-                    {trainingReport.status === "completed" && Number.isFinite(trainingReport.testAccuracy) ? ` · ผลทดสอบ ${((trainingReport.testAccuracy || 0) * 100).toFixed(1)}%` : ""}
-                  </p>
-                  {trainingReport.status === "running" && (
-                    <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100" role="progressbar" aria-valuemin={0} aria-valuemax={trainingReport.epochs} aria-valuenow={trainingReport.epoch} aria-label="ความคืบหน้าการฝึกโมเดล">
-                      <div className="h-full rounded-full bg-sky-600 transition-[width] duration-300" style={{ width: `${Math.min(100, trainingReport.epoch / Math.max(1, trainingReport.epochs) * 100)}%` }} />
-                    </div>
-                  )}
-                  <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                    {trainingReport.classes.map(item => (
-                      <div key={item.name} className="rounded-xl bg-slate-50 px-3 py-2.5 text-sm">
-                        <p className="font-bold text-slate-900">{item.name}</p>
-                        <p className="mt-1 text-xs leading-relaxed text-slate-600">ฝึก {item.trainSamples} คลิป · ตรวจ {item.validationSamples} · ทดสอบ {item.testSamples}</p>
-                      </div>
-                    ))}
+          <div id="model-training-report" hidden={!isTrainingReportExpanded} className="border-t border-slate-100 px-4 pb-4 pt-3 sm:px-5">
+            {!trainingReport && <p className="text-sm text-slate-600">ยังไม่มีรายงานการฝึก ชุดข้อมูลที่เก็บในหน้านี้จะยังไม่ถูกนำไปฝึกจนกว่าจะส่งออกและรันตัวเทรน</p>}
+            {trainingReport && (
+              <>
+                <p className="text-sm text-slate-600">
+                  {trainingReport.status === "running" ? "กำลังอัปเดตผลทุก 2 วินาที" : trainingReport.status === "completed" ? trainingReport.evaluationSplit === "all-data-no-evaluation" ? `โมเดลล่าสุดใช้คลิปต้นฉบับทั้ง ${trainingReport.totalSamples} คลิป จาก ${trainingReport.classes.length} คำฝึก` : `โมเดลล่าสุดใช้คลิปต้นฉบับ ${trainingReport.totalSamples} คลิป จาก ${trainingReport.classes.length} คำ` : "ดูรายละเอียดการฝึกครั้งล่าสุดด้านล่าง"}
+                  {trainingReport.status === "completed" && trainingReport.evaluationSplit === "all-data-no-evaluation" ? "." : ""}
+                  {trainingReport.status === "completed" && Number.isFinite(trainingReport.testAccuracy) ? ` · ผลทดสอบ ${((trainingReport.testAccuracy || 0) * 100).toFixed(1)}%` : ""}
+                </p>
+                {trainingReport.evaluationSplit === "all-data-no-evaluation" && (
+                  <p className="mt-1 text-xs leading-relaxed text-amber-800">ข้อควรรู้: รอบนี้ใช้ทุกคลิปฝึก จึงไม่มีชุดตรวจสอบ/ทดสอบแยก และไม่มีคะแนนทดสอบจากข้อมูลที่ไม่เคยเห็น</p>
+                )}
+                {trainingReport.status === "completed" && (
+                  <p className="mt-1 text-xs text-slate-500">ฝึกเสร็จเมื่อ {new Date(trainingReport.completedAt || trainingReport.startedAt).toLocaleString("th-TH")}</p>
+                )}
+                {trainingReport.status === "running" && (
+                  <div className="mt-3 h-2 overflow-hidden rounded-full bg-slate-100" role="progressbar" aria-valuemin={0} aria-valuemax={trainingReport.epochs} aria-valuenow={trainingReport.epoch} aria-label="ความคืบหน้าการฝึกโมเดล">
+                    <div className="h-full rounded-full bg-sky-600 transition-[width] duration-300" style={{ width: `${Math.min(100, trainingReport.epoch / Math.max(1, trainingReport.epochs) * 100)}%` }} />
                   </div>
-                  {trainingReport.evaluationSplit === "recording-held-out" && (
-                    <p className="mt-3 text-xs leading-relaxed text-amber-800">ผลตรวจแบ่งจากคลิปของผู้เก็บข้อมูล {trainingReport.contributorCount} คน ใน {trainingReport.sessionCount} รอบเก็บ จึงยังไม่ยืนยันผลกับผู้ใช้หรือรอบเก็บใหม่</p>
-                  )}
-                  {trainingReport.status === "failed" && trainingReport.error && <p className="mt-2 text-sm text-red-700">{trainingReport.error}</p>}
-                </>
-              )}
-            </div>
+                )}
+                <div className="mt-3 overflow-x-auto">
+                  <table className={cn("w-full text-left text-sm", trainingReport.evaluationSplit === "all-data-no-evaluation" ? "min-w-[22rem]" : "min-w-[32rem]")}>
+                    <thead className="text-xs text-slate-500">
+                      <tr>
+                        <th scope="col" className="pb-2 pr-4 font-semibold">คำ</th>
+                        {trainingReport.evaluationSplit === "all-data-no-evaluation" ? (
+                          <>
+                            <th scope="col" className="pb-2 px-3 text-right font-semibold">คลิปที่ใช้ฝึก</th>
+                            <th scope="col" className="pb-2 pl-3 text-right font-semibold">ชุดฝึกหลัง augmentation</th>
+                          </>
+                        ) : (
+                          <>
+                            <th scope="col" className="pb-2 px-3 text-right font-semibold">คลิปทั้งหมด</th>
+                            <th scope="col" className="pb-2 px-3 text-right font-semibold">ฝึก</th>
+                            <th scope="col" className="pb-2 px-3 text-right font-semibold">ตรวจสอบ</th>
+                            <th scope="col" className="pb-2 pl-3 text-right font-semibold">ทดสอบ</th>
+                          </>
+                        )}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {trainingReport.classes.map(item => (
+                        <tr key={item.name} className="border-t border-slate-100">
+                          <th scope="row" className="py-2 pr-4 font-semibold text-slate-900">{item.name}</th>
+                          {trainingReport.evaluationSplit === "all-data-no-evaluation" ? (
+                            <>
+                              <td className="px-3 py-2 text-right tabular-nums text-slate-600">{item.trainSamples}</td>
+                              <td className="py-2 pl-3 text-right tabular-nums text-slate-600">{item.augmentedTrainingSamples}</td>
+                            </>
+                          ) : (
+                            <>
+                              <td className="px-3 py-2 text-right tabular-nums text-slate-600">{item.totalSamples}</td>
+                              <td className="px-3 py-2 text-right tabular-nums text-slate-600">{item.trainSamples}</td>
+                              <td className="px-3 py-2 text-right tabular-nums text-slate-600">{item.validationSamples}</td>
+                              <td className="py-2 pl-3 text-right tabular-nums text-slate-600">{item.testSamples}</td>
+                            </>
+                          )}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                {trainingReport.evaluationSplit === "recording-held-out" && (
+                  <p className="mt-3 text-xs leading-relaxed text-amber-800">ผลตรวจแบ่งจากคลิปของผู้เก็บข้อมูล {trainingReport.contributorCount} คน ใน {trainingReport.sessionCount} รอบเก็บ จึงยังไม่ยืนยันผลกับผู้ใช้หรือรอบเก็บใหม่</p>
+                )}
+                {trainingReport.status === "failed" && trainingReport.error && <p className="mt-2 text-sm text-red-700">{trainingReport.error}</p>}
+              </>
+            )}
           </div>
         </section>
 
@@ -681,9 +721,6 @@ export default function Training() {
               })}
             </div>
 
-            <div className="mt-4 rounded-2xl bg-slate-50 p-3 text-sm leading-relaxed text-slate-600">
-              ตัวอย่างที่เก็บอยู่เฉพาะในเบราว์เซอร์นี้ เมื่อต้องการส่งให้ทีม ให้กด “ส่งออกไฟล์ JSON” ด้านบนแล้วส่งไฟล์ให้ผู้ดูแล
-            </div>
           </div>
         </div>
 

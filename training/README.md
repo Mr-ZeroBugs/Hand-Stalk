@@ -81,6 +81,13 @@ the signer confirms or the hands leave the view for 300 ms; only then does one
 word enter the chat. This is a conservative segmentation gate, not continuous
 sentence-level sign recognition.
 
+When fitting a candidate on every available original clip, set
+`SIGNTALK_EVALUATION_SPLIT=all-data`. This mode augments only the training
+examples and does not reserve validation or test clips, so it reports no
+independent accuracy and does not use validation-based early stopping. Use it
+for a final fit after evaluation decisions are frozen; evaluate on fresh,
+labelled recordings from people and sessions that were not used for training.
+
 ### Shared collection on Vercel
 
 Supabase can supply the persistent PostgreSQL database; you do not need to

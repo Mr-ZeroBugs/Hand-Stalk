@@ -33,7 +33,8 @@ class PreparedDatasets:
     test_source_ids: np.ndarray
 
 
-def _augment_training_only(x: np.ndarray, y: np.ndarray, seed: int):
+def augment_training_only(x: np.ndarray, y: np.ndarray, seed: int = 42):
+    """Augment examples passed as training data; never pass validation/test data."""
     rng = np.random.default_rng(seed)
     augmented_x = [x]
     augmented_y = [y]
@@ -93,7 +94,7 @@ def prepare_datasets(
     if any(set(y[ids].tolist()) != expected_classes for ids in (train_ids, val_ids, test_ids)):
         raise ValueError("Each partition needs recordings of every class; collect more from each contributor")
 
-    train_x, train_y = _augment_training_only(x[train_ids], y[train_ids], seed)
+    train_x, train_y = augment_training_only(x[train_ids], y[train_ids], seed)
     return PreparedDatasets(
         train_x=train_x,
         train_y=train_y,

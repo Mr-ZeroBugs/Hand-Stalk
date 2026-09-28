@@ -25,7 +25,7 @@ from tensorflow.keras.models import Sequential
 from tensorflow.keras.layers import LSTM, Dense, Dropout
 from tensorflow.keras.callbacks import Callback, EarlyStopping, ModelCheckpoint
 from config import DATA_PATH, MODELS_DIR, WEB_MODEL_DIR, SEQUENCE_LENGTH, NO_FEATURES
-from data_pipeline import prepare_datasets, require_single_capture_protocol
+from data_pipeline import augment_training_only, prepare_datasets, require_single_capture_protocol
 
 
 def load_data():
@@ -154,30 +154,47 @@ def train():
     print(f"Class distribution: {dict(zip(ACTIONS, [sum(y == i) for i in range(len(ACTIONS))]))}")
 
     requested_split = os.environ.get("SIGNTALK_EVALUATION_SPLIT", "contributors").lower()
-    if requested_split not in {"contributors", "recordings"}:
-        print("SIGNTALK_EVALUATION_SPLIT must be 'contributors' or 'recordings'.")
+    if requested_split not in {"contributors", "recordings", "all-data"}:
+        print("SIGNTALK_EVALUATION_SPLIT must be 'contributors', 'recordings', or 'all-data'.")
         return 1
     if requested_split == "contributors" and groups is None:
         print("Contributor-held-out evaluation needs contributor IDs; set SIGNTALK_EVALUATION_SPLIT=recordings only when clip-level evaluation is intended.")
         return 1
-    evaluation_groups = groups if requested_split == "contributors" else None
+    train_all_data = requested_split == "all-data"
+    if train_all_data:
+        train_source_ids = np.arange(len(y))
+        X_train, train_labels = augment_training_only(X, y, seed=42)
+        X_val = X_test = None
+        validation_labels = test_labels = None
+        validation_source_ids = test_source_ids = np.array([], dtype=np.int64)
+        evaluation_split = "all-data-no-evaluation"
+        print("Full-data fit: all original clips will be used; no independent validation/test set or accuracy will be produced.")
+    else:
+        evaluation_groups = groups if requested_split == "contributors" else None
+        try:
+            datasets = prepare_datasets(X, y, groups=evaluation_groups)
+        except ValueError as error:
+            print(f"Cannot create independent training, validation and test sets: {error}")
+            return 1
 
-    try:
-        datasets = prepare_datasets(X, y, groups=evaluation_groups)
-    except ValueError as error:
-        print(f"Cannot create independent training, validation and test sets: {error}")
-        return 1
+        X_train = datasets.train_x
+        train_labels = datasets.train_y
+        X_val = datasets.val_x
+        validation_labels = datasets.val_y
+        X_test = datasets.test_x
+        test_labels = datasets.test_y
+        train_source_ids = datasets.train_source_ids
+        validation_source_ids = datasets.val_source_ids
+        test_source_ids = datasets.test_source_ids
+        evaluation_split = "contributor-held-out" if evaluation_groups is not None else "recording-held-out"
 
-    X_train = datasets.train_x
-    X_val = datasets.val_x
-    X_test = datasets.test_x
-    y_train = to_categorical(datasets.train_y, num_classes=len(ACTIONS))
-    y_val = to_categorical(datasets.val_y, num_classes=len(ACTIONS))
-    y_test = to_categorical(datasets.test_y, num_classes=len(ACTIONS))
+    y_train = to_categorical(train_labels, num_classes=len(ACTIONS))
+    y_val = None if validation_labels is None else to_categorical(validation_labels, num_classes=len(ACTIONS))
+    y_test = None if test_labels is None else to_categorical(test_labels, num_classes=len(ACTIONS))
     print(f"Train set (augmented originals): {X_train.shape}")
-    print(f"Validation set (untouched originals): {X_val.shape}")
-    print(f"Independent test set (untouched originals): {X_test.shape}")
-    evaluation_split = "contributor-held-out" if evaluation_groups is not None else "recording-held-out"
+    if not train_all_data:
+        print(f"Validation set (untouched originals): {X_val.shape}")
+        print(f"Independent test set (untouched originals): {X_test.shape}")
     contributor_count = len({value for value in contributor_ids if value})
     session_count = len({value for value in session_ids if value})
     print("Evaluation split:", evaluation_split)
@@ -190,15 +207,13 @@ def train():
     model.compile(optimizer="adam", loss="categorical_crossentropy", metrics=["accuracy"])
 
     # Callbacks
-    early_stop = EarlyStopping(monitor="val_loss", patience=15, restore_best_weights=True, verbose=1)
     os.makedirs(MODELS_DIR, exist_ok=True)
     checkpoint = ModelCheckpoint(
         MODELS_DIR / "gesture_lstm.keras",
-        monitor="val_loss",
+        monitor="loss" if train_all_data else "val_loss",
         save_best_only=True,
         verbose=1
     )
-
     # Fit Model
     print("Training model...")
     # Cap epochs lower for small datasets to prevent peak overfitting
@@ -212,16 +227,16 @@ def train():
     epochs = int(os.environ.get("SIGNTALK_EPOCHS", default_epochs))
     classes = []
     for class_index, class_name in enumerate(ACTIONS):
-        train_count = int(np.sum(y[datasets.train_source_ids] == class_index))
-        validation_count = int(np.sum(y[datasets.val_source_ids] == class_index))
-        test_count = int(np.sum(y[datasets.test_source_ids] == class_index))
+        train_count = int(np.sum(y[train_source_ids] == class_index))
+        validation_count = int(np.sum(y[validation_source_ids] == class_index))
+        test_count = int(np.sum(y[test_source_ids] == class_index))
         classes.append({
             "name": str(class_name),
             "totalSamples": train_count + validation_count + test_count,
             "trainSamples": train_count,
             "validationSamples": validation_count,
             "testSamples": test_count,
-            "augmentedTrainingSamples": int(np.sum(datasets.train_y == class_index)),
+            "augmentedTrainingSamples": int(np.sum(train_labels == class_index)),
         })
     progress = {
         "status": "running",
@@ -231,43 +246,50 @@ def train():
         "epochs": epochs,
         "metrics": {},
         "evaluationSplit": evaluation_split,
+        "evaluationAvailable": not train_all_data,
         "contributorCount": contributor_count,
         "sessionCount": session_count,
         "totalSamples": int(len(y)),
         "classes": classes,
     }
     _write_training_progress(progress)
+    callbacks = []
+    if not train_all_data:
+        callbacks.append(EarlyStopping(monitor="val_loss", patience=15, restore_best_weights=True, verbose=1))
+    callbacks.extend([checkpoint, TrainingProgressCallback(progress)])
     try:
-        model.fit(
-            X_train,
-            y_train,
-            epochs=epochs,
-            batch_size=min(32, len(X_train)),
-            validation_data=(X_val, y_val),
-            callbacks=[early_stop, checkpoint, TrainingProgressCallback(progress)],
-            verbose=1
-        )
+        fit_options = {
+            "epochs": epochs,
+            "batch_size": min(32, len(X_train)),
+            "callbacks": callbacks,
+            "verbose": 1,
+        }
+        if not train_all_data:
+            fit_options["validation_data"] = (X_val, y_val)
+        model.fit(X_train, y_train, **fit_options)
     except Exception as error:
         progress.update({"status": "failed", "error": str(error)[:240]})
         _write_training_progress(progress)
         raise
 
-    # Evaluation
-    loss, accuracy = model.evaluate(X_test, y_test, verbose=0)
     progress.update({
         "status": "completed",
         "completedAt": datetime.now(timezone.utc).isoformat(),
-        "testLoss": float(loss),
-        "testAccuracy": float(accuracy),
     })
+    if not train_all_data:
+        loss, accuracy = model.evaluate(X_test, y_test, verbose=0)
+        progress.update({"testLoss": float(loss), "testAccuracy": float(accuracy)})
     with open(MODELS_DIR / "labels.json", "w", encoding="utf-8") as f:
         json.dump([str(action) for action in ACTIONS], f, ensure_ascii=False, indent=2)
     with open(MODELS_DIR / "capture_metadata.json", "w", encoding="utf-8") as f:
         json.dump({"captureProtocol": capture_protocol, "sequenceLength": SEQUENCE_LENGTH,
                    "features": NO_FEATURES}, f, ensure_ascii=False, indent=2)
     _write_training_progress(progress)
-    print(f"Final Test Loss: {loss:.4f}")
-    print(f"Final Test Accuracy: {accuracy * 100:.2f}%")
+    if not train_all_data:
+        print(f"Final Test Loss: {loss:.4f}")
+        print(f"Final Test Accuracy: {accuracy * 100:.2f}%")
+    else:
+        print("No independent test metric: every original clip was used for training.")
     print(f"Model saved to {MODELS_DIR / 'gesture_lstm.keras'}")
     print(f"Labels saved to {MODELS_DIR / 'labels.json'}")
 
