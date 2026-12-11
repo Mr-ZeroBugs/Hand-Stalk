@@ -1,12 +1,11 @@
 import { PropsWithChildren } from "react";
 import { Link, useLocation } from "wouter";
 import { cn } from "@/lib/utils";
-import { Languages, BookOpen, Home, Brain } from "lucide-react";
+import { Languages, Home, Brain } from "lucide-react";
 
 const navItems = [
     { href: "/", label: "หน้าหลัก", icon: Home },
     { href: "/translate", label: "เเปลภาษามือ", icon: Languages },
-    { href: "/talk-to-sign", label: "คลังท่าทาง", icon: BookOpen },
     { href: "/training", label: "เทรนโมเดล", icon: Brain },
 ];
 

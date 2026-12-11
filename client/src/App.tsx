@@ -9,7 +9,6 @@ import AppShell from "@/components/layout/AppShell";
 import Home from "@/pages/Home";
 
 const Translate = lazy(() => import("@/pages/Translate"));
-const TalkToSign = lazy(() => import("@/pages/TalkToSign"));
 const Training = lazy(() => import("@/pages/Training"));
 
 function Router() {
@@ -17,7 +16,6 @@ function Router() {
     <Switch>
       <Route path="/" component={Home} />
       <Route path="/translate" component={Translate} />
-      <Route path="/talk-to-sign" component={TalkToSign} />
       <Route path="/training" component={Training} />
       <Route component={NotFound} />
     </Switch>

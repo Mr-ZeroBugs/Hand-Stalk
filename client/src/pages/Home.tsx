@@ -3,7 +3,6 @@ import { motion, AnimatePresence, useScroll, useTransform } from "framer-motion"
 import { Link } from "wouter";
 import {
   Languages,
-  BookOpen,
   ArrowRight,
   ChevronRight,
   Camera,
@@ -44,16 +43,6 @@ const FEATURES = [
     cta: "เปิดกล้องแปลภาษา",
     dark: true,
     accent: "oklch(70% 0.12 350 / 0.14)",
-  },
-  {
-    icon: BookOpen,
-    tag: "Text to Sign",
-    title: "คลังคำศัพท์และจำลองท่าทาง",
-    body: "ค้นหาและเรียนรู้คำศัพท์ภาษามือไทยผ่านแบบจำลอง 3D โต้ตอบได้ เพื่อความเข้าใจที่ถูกต้อง",
-    href: "/talk-to-sign",
-    cta: "สำรวจคลังคำศัพท์",
-    dark: false,
-    accent: "oklch(70% 0.10 180 / 0.10)",
   },
 ];
 
@@ -230,21 +219,6 @@ export default function Home() {
                     <ArrowRight className="w-4 h-4 opacity-60" />
                   </motion.div>
                 </Link>
-                <Link href="/talk-to-sign">
-                  <motion.div
-                    whileHover={{ scale: 1.03, y: -2 }}
-                    whileTap={{ scale: 0.97 }}
-                    className="flex items-center gap-2 px-7 py-4 rounded-2xl cursor-pointer font-extrabold text-sm border select-none"
-                    style={{
-                      color: "oklch(35% 0.01 222)",
-                      borderColor: "oklch(82% 0.004 222)",
-                      background: "oklch(99% 0.002 222 / 0.7)",
-                    }}
-                  >
-                    <BookOpen className="w-4 h-4 text-slate-500" />
-                    สำรวจคลังท่าทาง
-                  </motion.div>
-                </Link>
               </motion.div>
 
               {/* Stats bar */}
@@ -388,7 +362,7 @@ export default function Home() {
                 className="text-[10px] font-black uppercase tracking-[0.26em] mb-3"
                 style={{ color: "oklch(60% 0.012 222)" }}
               >
-                ครบ ทั้งสองทิศทาง
+                การสื่อสารสองทาง
               </p>
               <h2
                 className="font-black leading-tight tracking-tight"
@@ -397,17 +371,17 @@ export default function Home() {
                   color: "oklch(18% 0.01 222)",
                 }}
               >
-                2 โหมดหลักในการแปลภาษา
+                แปลภาษามือและสนทนาในหน้าเดียว
               </h2>
               <p
                 className="mt-3 font-medium max-w-[54ch]"
                 style={{ fontSize: "1rem", color: "oklch(48% 0.008 222)" }}
               >
-                ไม่ว่าจะแปลจากท่ามือเป็นข้อความ หรือค้นหาคำศัพท์ภาษามือ ระบบพร้อมรองรับทุกทิศทาง
+                แปลท่าทางภาษามือเป็นข้อความและเสียงพูด พร้อมรับข้อความตอบกลับจากการพูดหรือพิมพ์แบบเรียลไทม์
               </p>
             </motion.div>
 
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="grid grid-cols-1 gap-5">
               {FEATURES.map((f, i) => (
                 <motion.div
                   key={f.tag}
